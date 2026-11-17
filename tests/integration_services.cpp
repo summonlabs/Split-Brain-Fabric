@@ -6,6 +6,7 @@
 
 #include "sbf/audit.hpp"
 #include "sbf/coordinator.hpp"
+#include "sbf/net.hpp"
 #include "sbf/registry.hpp"
 #include "sbf/text.hpp"
 #include "sbf/witness.hpp"
@@ -409,4 +410,20 @@ SBF_TEST(integration, max_sessions_is_enforced_without_instability) {
   for (auto& client : clients) client->close();
   fabric.stop();
 }
+SBF_TEST(integration, a_second_listener_cannot_take_a_listening_port) {
+  CHECK_OK(net::initialize());
+  net::Endpoint endpoint;
+  endpoint.host = "127.0.0.1";
+  endpoint.port = 0;
+  net::Listener first;
+  CHECK_OK(net::Listener::listen(endpoint, first, 8));
+  net::Endpoint taken = endpoint;
+  taken.port = first.port();
+  net::Listener second;
+  // Two arbiters must never share one listening port: the second listen fails.
+  CHECK(!net::Listener::listen(taken, second, 8).is_ok());
+  second.stop();
+  first.stop();
+}
+
 SBF_TEST_MAIN

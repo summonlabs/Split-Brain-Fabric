@@ -276,7 +276,17 @@ Status Listener::listen(const Endpoint& endpoint, Listener& out, std::uint32_t b
     raw_socket handle = ::socket(candidate->ai_family, candidate->ai_socktype, candidate->ai_protocol);
     if (handle == kInvalidSocket) continue;
     Socket socket(from_raw(handle));
+#ifdef _WIN32
+    // SO_REUSEADDR on Windows lets a second socket bind a port that is still
+    // listening; exclusive use makes that second bind fail instead.
+    {
+      const int exclusive = 1;
+      (void)::setsockopt(handle, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive),
+                         sizeof(exclusive));
+    }
+#else
     socket.set_reuse_address(true);
+#endif
     if (::bind(handle, candidate->ai_addr, static_cast<int>(candidate->ai_addrlen)) != 0) {
       continue;
     }

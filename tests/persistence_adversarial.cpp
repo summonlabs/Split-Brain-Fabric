@@ -1,7 +1,9 @@
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "sbf/persistence.hpp"
@@ -305,4 +307,62 @@ SBF_TEST(persistence, atomic_write_never_leaves_a_partial_target) {
   CHECK_OUTCOME(read_file_bounded(directory.path / "missing.bin", 1024, value), Outcome::NotFound);
   CHECK_OUTCOME(read_file_bounded(target, 2, value), Outcome::Invalid);
 }
+SBF_TEST(persistence, a_checkpoint_waits_for_a_reader_of_the_snapshot_to_close) {
+  TempDir directory("persistence-snapshot-reader");
+  const StoreId store_id = StoreId::make("store-1");
+  StoreOpenOptions options;
+  StoreRecoveryReport report;
+  Store store;
+  CHECK_OK(Store::open(directory.path, store_id, options, store, report));
+  CHECK_OK(store.append(record_of(RecordKind::StepAdvance, 1, "p")));
+  CHECK_OK(store.checkpoint("state-one", Sequence{1}, Step{1}));
+  CHECK_OK(store.append(record_of(RecordKind::StepAdvance, 2, "p")));
+  bool reader_opened = false;
+  bool checkpointed = false;
+  {
+    // Another tool reading the store (an inspection, a scan) holds the snapshot
+    // open while the next checkpoint replaces it, and closes it shortly after.
+    std::ifstream reader(directory.path / "sbf.snapshot", std::ios::binary);
+    reader_opened = reader.is_open();
+    std::thread writer([&store, &checkpointed] {
+      checkpointed = store.checkpoint("state-two", Sequence{2}, Step{2}).is_ok();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    reader.close();
+    writer.join();
+  }
+  CHECK(reader_opened);
+  // The replacement waits for the reader instead of failing the checkpoint.
+  CHECK(checkpointed);
+}
+
+SBF_TEST(persistence, a_checkpoint_waits_for_a_reader_of_the_journal_to_close) {
+  TempDir directory("persistence-journal-reader");
+  const StoreId store_id = StoreId::make("store-1");
+  StoreOpenOptions options;
+  StoreRecoveryReport report;
+  Store store;
+  CHECK_OK(Store::open(directory.path, store_id, options, store, report));
+  CHECK_OK(store.append(record_of(RecordKind::StepAdvance, 1, "p")));
+  bool reader_opened = false;
+  bool checkpointed = false;
+  {
+    // Another tool reading the store (an inspection, a scan) holds the journal
+    // open while the checkpoint rotates it, and closes it shortly after.
+    std::ifstream reader(directory.path / "sbf.journal", std::ios::binary);
+    reader_opened = reader.is_open();
+    std::thread writer([&store, &checkpointed] {
+      checkpointed = store.checkpoint("state-one", Sequence{1}, Step{1}).is_ok();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    reader.close();
+    writer.join();
+  }
+  CHECK(reader_opened);
+  // The rotation waits for the reader instead of failing with the journal
+  // closed, so the store keeps accepting records.
+  CHECK(checkpointed);
+  CHECK_OK(store.append(record_of(RecordKind::StepAdvance, 2, "p")));
+}
+
 SBF_TEST_MAIN
