@@ -208,6 +208,17 @@ AuthorityPlan select_authority_set(const std::vector<AuthorityRequest>& candidat
     return plan;
   }
   if (node_budget == 0) node_budget = limits::kMaxSearchNodes;
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    for (std::size_t j = i + 1; j < candidates.size(); ++j) {
+      if (candidates[i].claim == candidates[j].claim) {
+        // A plan names its members by claim: two candidates under one claim cannot be told
+        // apart in it.
+        plan.outcome = SelectionOutcome::Invalid;
+        plan.status = Status::make(Outcome::Invalid, Reason::DuplicateEntry, j);
+        return plan;
+      }
+    }
+  }
 
   std::vector<AuthorityDecision> decisions;
   SearchState state = prepare(candidates, view, decisions, node_budget);
@@ -342,7 +353,9 @@ Status validate_plan(const AuthorityPlan& plan, const std::vector<AuthorityReque
     if (!recheck.is_authoritative()) {
       return Status::make(Outcome::Invalid, Reason::PlanInvalid, recheck.status.aux);
     }
-    if (!(recheck.digest() == decision.digest())) {
+    if (!(recheck.digest() == decision.digest()) || !(recheck.claim == decision.claim) ||
+        !(recheck.scope == decision.scope) || recheck.valid_from != decision.valid_from ||
+        recheck.valid_until != decision.valid_until || recheck.must_fence != decision.must_fence) {
       return Status::make(Outcome::Corrupt, Reason::InternalInvariantViolation);
     }
     selected.push_back(match);

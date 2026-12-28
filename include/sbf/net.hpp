@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <memory>
 #include <string>
 
@@ -37,6 +38,8 @@ class Socket {
   void close() noexcept;
   // Unblocks any thread blocked in recv/send on this socket.
   void shutdown() noexcept;
+  // Ends the sending direction only: the peer reads what was sent, then the end.
+  void finish_sending() noexcept;
 
   bool set_nodelay(bool enabled) noexcept;
   bool set_reuse_address(bool enabled) noexcept;
@@ -76,6 +79,8 @@ class Listener {
   const Endpoint& endpoint() const noexcept { return endpoint_; }
 
  private:
+  // Held while accept() uses the handle, so that stop() never closes it under accept().
+  std::mutex handle_mutex_;
   Socket socket_;
   Endpoint endpoint_;
   std::uint16_t port_ = 0;

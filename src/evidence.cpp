@@ -15,7 +15,17 @@ bool attestation_less(const WitnessAttestation& a, const WitnessAttestation& b) 
   if (auto c = a.incarnation <=> b.incarnation; c != 0) return c < 0;
   if (auto c = a.witness_sequence <=> b.witness_sequence; c != 0) return c < 0;
   if (auto c = a.witness_generation <=> b.witness_generation; c != 0) return c < 0;
-  return a.fence_token < b.fence_token;
+  if (auto c = a.fence_token <=> b.fence_token; c != 0) return c < 0;
+  // The rest only separates statements that share a sequence number, so that the outcome
+  // never depends on the order in which they arrived.
+  if (auto c = a.subject_domain <=> b.subject_domain; c != 0) return c < 0;
+  if (!(a.subject_scope == b.subject_scope)) {
+    return a.subject_scope.bytes() < b.subject_scope.bytes();
+  }
+  if (auto c = a.policy_generation <=> b.policy_generation; c != 0) return c < 0;
+  if (auto c = a.issued_at <=> b.issued_at; c != 0) return c < 0;
+  if (auto c = a.valid_until <=> b.valid_until; c != 0) return c < 0;
+  return a.support < b.support;
 }
 
 }  // namespace
@@ -168,7 +178,13 @@ EvidenceAssessment assess_evidence(const EvidenceRequest& request, const QuorumP
     {
       const auto latest = latest_index.find(attestation.witness);
       if (latest != latest_index.end() && latest->second != index) {
-        // Superseded by a newer statement from the same witness in this bundle.
+        // Superseded by a newer statement from the same witness in this bundle. A sequence
+        // number names one statement: two different ones under it contradict each other.
+        const WitnessAttestation& newest = sorted[latest->second];
+        if (attestation.witness_sequence == newest.witness_sequence &&
+            (attestation_less(attestation, newest) || attestation_less(newest, attestation))) {
+          any_conflict = true;
+        }
         ++out.duplicate_attestations;
         ++out.replayed_attestations;
         continue;
@@ -228,6 +244,13 @@ EvidenceAssessment assess_evidence(const EvidenceRequest& request, const QuorumP
     }
     if (attestation.valid_until.value() < request.as_of.value()) {
       seen_sequence[attestation.witness] = attestation.witness_sequence;
+      ++out.rejected_attestations;
+      any_stale = true;
+      continue;
+    }
+    if (attestation.issued_at.value() < request.as_of.value() &&
+        request.as_of.value() - attestation.issued_at.value() > profile.evidence_horizon_steps) {
+      // However long the witness meant it to hold, the profile bounds the age of evidence.
       ++out.rejected_attestations;
       any_stale = true;
       continue;

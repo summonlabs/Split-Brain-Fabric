@@ -50,3 +50,25 @@ add_test(NAME sbf-test-install-consumer
     -DSBF_BUILD_TYPE=${CMAKE_BUILD_TYPE}
     -DSBF_EXPECT_TOOLS=${SBF_BUILD_TOOLS}
     -P "${CMAKE_CURRENT_SOURCE_DIR}/install_consumer/run_consumer_test.cmake")
+
+# One case for each promise that was once broken, an executable for each subject.
+foreach(subject core restart protocol net registry arbiter selection evidence store lineage
+        coordinator tools service chain)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/contract/test_contract_${subject}.cpp")
+    set(contract test_contract_${subject})
+    sbf_add_test(${contract} contract/test_contract_${subject}.cpp)
+    if(SBF_BUILD_TOOLS)
+      add_dependencies(${contract} sbf-registry sbf-witness sbf-coordinator sbfctl)
+      target_compile_definitions(${contract} PRIVATE
+        SBF_REGISTRY_EXE="$<TARGET_FILE:sbf-registry>"
+        SBF_WITNESS_EXE="$<TARGET_FILE:sbf-witness>"
+        SBF_COORDINATOR_EXE="$<TARGET_FILE:sbf-coordinator>"
+        SBF_CTL_EXE="$<TARGET_FILE:sbfctl>")
+    endif()
+    if(SBF_BUILD_EXAMPLES)
+      add_dependencies(${contract} sbf-example-fence)
+      target_compile_definitions(${contract} PRIVATE
+        SBF_EXAMPLE_EXE="$<TARGET_FILE:sbf-example-fence>")
+    endif()
+  endif()
+endforeach()

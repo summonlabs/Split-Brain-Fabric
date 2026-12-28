@@ -16,8 +16,10 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
+#include "sbf/limits.hpp"
 #include "sbf/net.hpp"
 
 namespace sbf::internal {
@@ -33,15 +35,14 @@ class ConnectionHub {
   // its snapshot: it is either in the snapshot or it observes stopping_ and is
   // shut down immediately. Without this the peer thread would park forever in a
   // blocking read on a socket nobody will ever close.
-  void add(const std::shared_ptr<net::Socket>& socket) {
-    bool stopping = false;
-    {
-      std::lock_guard<std::mutex> guard(mutex_);
-      ++active_;
-      live_.push_back(LiveConnection{socket});
-      stopping = stopping_;
-    }
-    if (stopping && socket) socket->shutdown();
+  // False when the service stops or has as many connections as it can serve. The connection
+  // is then not taken over.
+  bool add(const std::shared_ptr<net::Socket>& socket) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (stopping_ || active_ >= limits::kMaxSessions + limits::kListenBacklog) return false;
+    ++active_;
+    live_.push_back(LiveConnection{socket});
+    return true;
   }
 
   void remove(const std::shared_ptr<net::Socket>& socket) {
@@ -64,20 +65,34 @@ class ConnectionHub {
   // Marks the hub as stopping and shuts every live socket down so that blocked
   // reads return immediately.
   void begin_stop() {
-    std::vector<std::shared_ptr<net::Socket>> victims;
-    {
-      std::lock_guard<std::mutex> guard(mutex_);
-      if (stopping_) return;
-      stopping_ = true;
-      for (auto& entry : live_) victims.push_back(entry.socket);
-    }
-    for (auto& socket : victims) {
-      if (socket) socket->shutdown();
+    // Under the lock: a connection that ends at the same time closes its handle under it as
+    // well, so no handle is shut down that already belongs to somebody else.
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (stopping_) return;
+    stopping_ = true;
+    for (auto& entry : live_) {
+      if (entry.socket) entry.socket->shutdown();
     }
   }
 
-  // Waits until every connection thread has deregistered. Called without any
-  // other lock held.
+  // Ends one connection. After a refusal the peer first gets the time to read it: closing
+  // with unread bytes resets the connection and takes the answer with it.
+  void end(const std::shared_ptr<net::Socket>& socket, bool refused) {
+    if (refused && !stopping()) {
+      socket->finish_sending();
+      std::string rest;
+      for (int waited = 0; waited < 20 && !stopping(); ++waited) {
+        bool readable = false;
+        if (!socket->wait_readable(10, readable).is_ok()) break;
+        std::size_t read = 0;
+        if (readable && (!socket->read_some(rest, 65536, read).is_ok() || read == 0)) break;
+      }
+    }
+    std::lock_guard<std::mutex> guard(mutex_);
+    socket->shutdown();
+    socket->close();
+  }
+
   void wait_drained() {
     std::unique_lock<std::mutex> lock(mutex_);
     while (active_ != 0) {

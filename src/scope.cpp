@@ -134,14 +134,18 @@ std::vector<ExtentId> intersect_merge(const Scope& a, const Scope& b) {
 Status ScopeIndex::add(const ClaimId& claim, const Scope& scope) {
   if (claim.empty()) return Status::make(Outcome::Invalid, Reason::EmptyValue);
   if (scope.empty()) return Status::make(Outcome::Invalid, Reason::EmptyExtentSet);
+  // A refused claim leaves no extent of it in the index.
+  std::vector<Entry> added;
   for (const auto& extent : scope.extents()) {
-    if (entries_.size() >= limits::kMaxIndexedExtents) {
-      return Status::make(Outcome::Exhausted, Reason::BoundedTableFull, entries_.size());
-    }
     Entry entry{extent, claim};
     const auto it = std::lower_bound(entries_.begin(), entries_.end(), entry);
-    if (it != entries_.end() && *it == entry) continue;  // already indexed
-    entries_.insert(it, entry);
+    if (it == entries_.end() || !(*it == entry)) added.push_back(std::move(entry));
+  }
+  if (entries_.size() + added.size() > limits::kMaxIndexedExtents) {
+    return Status::make(Outcome::Exhausted, Reason::BoundedTableFull, entries_.size());
+  }
+  for (auto& entry : added) {
+    entries_.insert(std::lower_bound(entries_.begin(), entries_.end(), entry), entry);
   }
   return Status::ok();
 }

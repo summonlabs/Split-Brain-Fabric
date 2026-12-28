@@ -86,6 +86,61 @@ inline bool parse(int argc, char** argv, int start, Options& out, std::string& e
 
 // Publishes the effective endpoint so a supervising process can discover a port
 // that was chosen by the operating system.
+// One option a tool understands.
+struct Rule {
+  enum class Kind { Text, Flag, Number };
+  std::string_view name;
+  Kind kind = Kind::Text;
+  std::uint64_t minimum = 0;
+  std::uint64_t maximum = ~std::uint64_t{0};
+  bool repeatable = false;
+};
+
+inline Rule text_option(std::string_view name) { return Rule{name}; }
+inline Rule flag_option(std::string_view name) { return Rule{name, Rule::Kind::Flag}; }
+inline Rule list_option(std::string_view name) {
+  return Rule{name, Rule::Kind::Text, 0, 0, true};
+}
+inline Rule number_option(std::string_view name, std::uint64_t minimum, std::uint64_t maximum) {
+  return Rule{name, Rule::Kind::Number, minimum, maximum};
+}
+
+// Checks the whole command line before anything is opened or connected. An option that is
+// not understood is refused: running without it would be another request than the one asked.
+inline bool accept(const Options& options, const std::vector<Rule>& rules, std::string& error) {
+  for (std::size_t i = 0; i < options.values.size(); ++i) {
+    const auto& [name, value] = options.values[i];
+    const Rule* rule = nullptr;
+    for (const Rule& candidate : rules) {
+      if (candidate.name == name) rule = &candidate;
+    }
+    if (rule == nullptr) {
+      error = "unknown option: --" + name;
+      return false;
+    }
+    for (std::size_t j = 0; j < i && !rule->repeatable; ++j) {
+      if (options.values[j].first == name) {
+        error = "--" + name + " is given more than once";
+        return false;
+      }
+    }
+    if (rule->kind == Rule::Kind::Flag && value != "true" && value != "false") {
+      error = "--" + name + " is true or false, not " + value;
+      return false;
+    }
+    if (rule->kind == Rule::Kind::Number) {
+      std::uint64_t number = 0;
+      if (!text::parse_u64(value, number).is_ok() || number < rule->minimum ||
+          number > rule->maximum) {
+        error = "--" + name + " expects a number from " + std::to_string(rule->minimum) + " to " +
+                std::to_string(rule->maximum) + ", not " + value;
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 inline bool announce(const std::string& path, const std::string& endpoint, std::uint64_t pid) {
   if (path.empty()) return true;
   std::ofstream file(path, std::ios::binary | std::ios::trunc);

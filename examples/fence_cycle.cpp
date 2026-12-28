@@ -35,10 +35,22 @@ void wait_for_ready(const std::function<bool()>& predicate) {
 
 int run() {
   using namespace sbf;
-  const std::filesystem::path root = std::filesystem::temp_directory_path() / "sbf-example";
+  // A directory of its own: another run, or anything else under a fixed name, stays untouched.
+  const std::filesystem::path root =
+      std::filesystem::temp_directory_path() /
+      ("sbf-example-" +
+       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
   std::error_code ec;
-  std::filesystem::remove_all(root, ec);
   std::filesystem::create_directories(root, ec);
+  // Declared before the services, so that they have let go of their files when it runs.
+  struct Cleanup {
+    std::filesystem::path root;
+    ~Cleanup() {
+      std::error_code ignored;
+      std::filesystem::remove_all(root, ignored);
+    }
+  };
+  const Cleanup cleanup{root};
 
   const auto store_id = StoreId::make("example-store");
   const auto node_id = NodeId::make("example-registry");

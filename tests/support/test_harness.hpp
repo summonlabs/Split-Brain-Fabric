@@ -13,13 +13,34 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <vector>
 
 #include "sbf/status.hpp"
 
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace sbf::test {
+
+// Everything a suite writes lies in one directory of its own process, which run_all()
+// removes again: suites run side by side, and nothing of them stays behind.
+inline const std::filesystem::path& temp_root() {
+  static const std::filesystem::path root = [] {
+#ifdef _WIN32
+    const auto process = ::_getpid();
+#else
+    const auto process = ::getpid();
+#endif
+    return std::filesystem::temp_directory_path() / ("sbf-tests-" + std::to_string(process));
+  }();
+  return root;
+}
 
 struct Case {
   const char* suite;
@@ -109,8 +130,13 @@ class Rng {
 inline int run_all(int argc, char** argv) {
   std::uint64_t only_seed = 0;
   std::string filter;
+  std::string only_case;
   for (int i = 1; i < argc; ++i) {
     const std::string argument = argv[i];
+    if (argument == "--case" && i + 1 < argc) {
+      only_case = argv[++i];
+      continue;
+    }
     if (argument == "--seed" && i + 1 < argc) {
       only_seed = std::strtoull(argv[++i], nullptr, 10);
     } else if (argument.rfind("--filter=", 0) == 0) {
@@ -119,10 +145,13 @@ inline int run_all(int argc, char** argv) {
   }
   (void)only_seed;
 
+  std::error_code ec;
+  std::filesystem::remove_all(temp_root(), ec);
   std::uint64_t executed = 0;
   for (const auto& test_case : registry()) {
     const std::string full = std::string(test_case.suite) + "." + test_case.name;
     if (!filter.empty() && full.find(filter) == std::string::npos) continue;
+    if (!only_case.empty() && only_case != test_case.name) continue;
     ++executed;
     try {
       test_case.fn();
@@ -131,6 +160,11 @@ inline int run_all(int argc, char** argv) {
     } catch (...) {
       report_failure(test_case.name, 0, "uncaught non-standard exception");
     }
+  }
+  std::filesystem::remove_all(temp_root(), ec);
+  if (!only_case.empty() && executed == 0) {
+    report_failure(only_case.c_str(), 0, "no case has this name");
+    return 2;
   }
   std::printf("cases=%llu checks=%llu failures=%llu\n",
               static_cast<unsigned long long>(executed),

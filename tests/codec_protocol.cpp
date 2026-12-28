@@ -14,17 +14,6 @@ Scope make_scope(std::string_view csv) {
   return scope.value_or(Scope{});
 }
 
-QuorumProfile make_profile() {
-  QuorumProfile profile;
-  profile.policy = PolicyId::make("policy-1");
-  profile.generation = Generation{1};
-  profile.witnesses.push_back(WitnessSlot{WitnessId::make("w-a"), FaultDomainId::make("fd-a")});
-  profile.witnesses.push_back(WitnessSlot{WitnessId::make("w-b"), FaultDomainId::make("fd-b")});
-  profile.mode = QuorumMode::MajorityDistinctWitnesses;
-  profile.min_fault_domains = 2;
-  return profile;
-}
-
 WitnessAttestation make_attestation(std::string_view witness, std::uint64_t sequence) {
   WitnessAttestation attestation;
   attestation.witness = WitnessId::make(witness);

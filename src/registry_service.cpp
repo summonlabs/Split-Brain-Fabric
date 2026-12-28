@@ -1,3 +1,5 @@
+#include <system_error>
+#include <chrono>
 #include <algorithm>
 #include <cstdio>
 #include <map>
@@ -7,6 +9,7 @@
 #include <vector>
 
 #include "conn_hub.hpp"
+#include "file_io.hpp"
 #include "sbf/registry.hpp"
 #include "sbf/text.hpp"
 
@@ -31,6 +34,11 @@ bool closes_connection(Reason reason) noexcept {
   }
 }
 
+// Observers and witnesses look on. They define, fence and release nothing.
+bool may_change(ClientKind kind) noexcept {
+  return kind == ClientKind::Coordinator || kind == ClientKind::Operator;
+}
+
 }  // namespace
 
 RegistryService::~RegistryService() {
@@ -44,6 +52,13 @@ Status RegistryService::open(const RegistryConfig& config, const std::filesystem
   config_ = config;
   directory_ = directory;
   if (auto st = ensure_directory(directory); !st.is_ok()) return st;
+  if (auto st = internal::DirectoryLock::take(directory / "sbf.lock", directory_lock_); !st.is_ok()) {
+    return st;
+  }
+  // Nothing of an earlier open() of this object survives into this one.
+  state_ = RegistryState{};
+  store_failure_ = Status::ok();
+  records_since_checkpoint_ = 0;
 
   StoreOpenOptions options;
   options.create_if_missing = true;
@@ -57,9 +72,12 @@ Status RegistryService::open(const RegistryConfig& config, const std::filesystem
   // The fenced effect boundary is opened before any authority is restored, so
   // that the durable token floor is available to the recovery step below.
   FabricStore fabric;
-  if (auto st = FabricStore::open(directory, config.store_id, options, fabric, report); !st.is_ok()) {
+  StoreRecoveryReport effects;
+  if (auto st = FabricStore::open(directory, config.store_id, options, fabric, effects); !st.is_ok()) {
     return st;
   }
+  report.torn_tail_recovered = report.torn_tail_recovered || effects.torn_tail_recovered;
+  report.torn_tail_bytes += effects.torn_tail_bytes;
   state_.set_fabric(std::move(fabric));
 
   StepClock clock;
@@ -70,7 +88,12 @@ Status RegistryService::open(const RegistryConfig& config, const std::filesystem
   // 1. Durable definitions, lineage, fences and committed outcomes.
   std::string blob;
   SnapshotHeader header;
-  if (store_.load_snapshot(blob, header).is_ok()) {
+  const Status loaded = store_.load_snapshot(blob, header);
+  if (!loaded.is_ok() && loaded.outcome != Outcome::NotFound) {
+    // It is there and cannot be read: going on without it would forget what it covers.
+    return loaded;
+  }
+  if (loaded.is_ok()) {
     if (auto st = state_.deserialize(blob); !st.is_ok()) return st;
     if (!(state_.store_id() == config.store_id)) {
       return Status::make(Outcome::Conflict, Reason::StoreNotFound);
@@ -98,6 +121,7 @@ Status RegistryService::open(const RegistryConfig& config, const std::filesystem
   }
   const Step now = state_.clock().now();
   if (auto st = state_.recover_after_restart(records, now); !st.is_ok()) return st;
+  if (auto st = state_.adopt_policy(config.policy, records, now); !st.is_ok()) return st;
   if (auto st = append_records(records); !st.is_ok()) return st;
 
   recovery_ = report;
@@ -109,6 +133,7 @@ Status RegistryService::open(const RegistryConfig& config, const std::filesystem
 
 Status RegistryService::define_domain(const DomainDefinition& definition) {
   std::lock_guard<std::mutex> guard(state_mutex_);
+  if (!store_failure_.is_ok()) return store_failure_;
   if (!state_.clock().advance()) {
     return Status::make(Outcome::Exhausted, Reason::CounterOverflow);
   }
@@ -121,16 +146,19 @@ Status RegistryService::define_domain(const DomainDefinition& definition) {
 
 Status RegistryService::append_records(std::vector<JournalRecord>& records) {
   for (auto& record : records) {
-    if (auto st = store_.append(record); !st.is_ok()) return st;
+    if (!store_failure_.is_ok()) break;
+    if (auto st = store_.append(record); !st.is_ok()) {
+      store_failure_ = Status::make(Outcome::Unreachable, Reason::EffectNotVerified, st.aux);
+      break;
+    }
     ++records_since_checkpoint_;
   }
   records.clear();
+  if (!store_failure_.is_ok()) return store_failure_;
   if (records_since_checkpoint_ >= config_.checkpoint_every_records) {
-    if (auto st = store_.checkpoint(state_.serialize(), store_.last_sequence(),
-                                    state_.clock().now());
-        !st.is_ok()) {
-      return st;
-    }
+    // Every record is durable in the journal already. A checkpoint that fails is tried again
+    // after as many records more; it does not turn a durable change into a failed one.
+    (void)store_.checkpoint(state_.serialize(), store_.last_sequence(), state_.clock().now());
     records_since_checkpoint_ = 0;
   }
   return Status::ok();
@@ -156,13 +184,22 @@ void RegistryService::stop() {
   phase_.store(RegistryPhase::Draining);
   std::shared_ptr<internal::ConnectionHub> hub;
   {
+    std::lock_guard<std::mutex> guard(state_mutex_);
     hub = hub_;
   }
   if (hub) hub->begin_stop();
 }
 
 void RegistryService::join() {
-  if (thread_.joinable()) thread_.join();
+  if (thread_.joinable()) {
+    thread_.join();
+    // The directory is free for the next registry. This one writes nothing more.
+    std::lock_guard<std::mutex> guard(state_mutex_);
+    if (store_failure_.is_ok()) {
+      store_failure_ = Status::make(Outcome::Closed, Reason::ShutdownInProgress);
+    }
+    directory_lock_.reset();
+  }
   phase_.store(RegistryPhase::Stopped);
 }
 
@@ -182,11 +219,17 @@ void RegistryService::run() {
     const Status accepted = listener_.accept(*socket);
     if (!accepted.is_ok()) {
       if (accepted.outcome == Outcome::Closed) break;
+      // Out of descriptors, for one: the next attempt needs a moment, not the processor.
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
       continue;
     }
     if (stopping_.load()) break;
-    hub->add(socket);
-    std::thread worker([this, hub, socket]() {
+    if (!hub->add(socket)) {
+      socket->close();
+      continue;
+    }
+    const auto serve = [this, hub, socket]() {
+      bool refused = false;
       FrameDecoder decoder;
       std::vector<Frame> frames;
       SessionBinding binding;
@@ -286,15 +329,20 @@ void RegistryService::run() {
           }
         }
         frames.clear();
+        refused = stop_connection && !stopping_.load();
         if (stop_connection) break;
         if (stopping_.load()) break;
       }
       if (binding.session.is_set()) release_session(binding.session);
-      socket->shutdown();
-      socket->close();
+      hub->end(socket, refused);
       hub->remove(socket);
-    });
-    worker.detach();
+    };
+    try {
+      std::thread(serve).detach();
+    } catch (const std::system_error&) {
+      hub->end(socket, false);
+      hub->remove(socket);
+    }
   }
   if (stopping_.load()) listener_.stop();
   hub->begin_stop();
@@ -312,6 +360,7 @@ Status RegistryService::handle_hello(const HelloRequest& request, HelloResponse&
                         request.client_protocol);
   }
   std::lock_guard<std::mutex> guard(state_mutex_);
+  if (!store_failure_.is_ok()) return store_failure_;
   if (sessions_.size() >= config_.max_sessions) {
     return Status::make(Outcome::Exhausted, Reason::BoundedTableFull, sessions_.size());
   }
@@ -381,7 +430,11 @@ Status RegistryService::handle_frame(const Frame& frame, const SessionBinding& b
       DefineDomainRequest request;
       if (auto st = decode(frame.payload, request); !st.is_ok()) return st;
       if (auto st = check_envelope(request.envelope, binding); !st.is_ok()) return st;
+      if (!may_change(binding.kind)) {
+        return Status::make(Outcome::Refused, Reason::EligibilityNotAuthorization);
+      }
       std::lock_guard<std::mutex> guard(state_mutex_);
+      if (!store_failure_.is_ok()) return store_failure_;
       if (!state_.clock().advance()) {
         return Status::make(Outcome::Exhausted, Reason::CounterOverflow);
       }
@@ -405,6 +458,7 @@ Status RegistryService::handle_frame(const Frame& frame, const SessionBinding& b
         return Status::make(Outcome::Refused, Reason::EligibilityNotAuthorization);
       }
       std::lock_guard<std::mutex> guard(state_mutex_);
+      if (!store_failure_.is_ok()) return store_failure_;
       if (!state_.clock().advance()) {
         return Status::make(Outcome::Exhausted, Reason::CounterOverflow);
       }
@@ -419,7 +473,13 @@ Status RegistryService::handle_frame(const Frame& frame, const SessionBinding& b
       DecideRequest request;
       if (auto st = decode(frame.payload, request); !st.is_ok()) return st;
       if (auto st = check_envelope(request.envelope, binding); !st.is_ok()) return st;
+      if (request.mode == AuthorityMode::ExclusiveMutation &&
+          request.incarnation != binding.incarnation) {
+        // Authority is decided for the process that asks, never for another one.
+        return Status::make(Outcome::Invalid, Reason::SessionMismatch, 6);
+      }
       std::lock_guard<std::mutex> guard(state_mutex_);
+      if (!store_failure_.is_ok()) return store_failure_;
       if (!state_.clock().advance()) {
         return Status::make(Outcome::Exhausted, Reason::CounterOverflow);
       }
@@ -433,10 +493,14 @@ Status RegistryService::handle_frame(const Frame& frame, const SessionBinding& b
       CommitRequest request;
       if (auto st = decode(frame.payload, request); !st.is_ok()) return st;
       if (auto st = check_envelope(request.envelope, binding); !st.is_ok()) return st;
+      if (request.incarnation != binding.incarnation) {
+        return Status::make(Outcome::Invalid, Reason::SessionMismatch, 7);
+      }
       if (binding.kind != ClientKind::Coordinator) {
         return Status::make(Outcome::Refused, Reason::EligibilityNotAuthorization);
       }
       std::lock_guard<std::mutex> guard(state_mutex_);
+      if (!store_failure_.is_ok()) return store_failure_;
       if (!state_.clock().advance()) {
         return Status::make(Outcome::Exhausted, Reason::CounterOverflow);
       }
@@ -451,7 +515,11 @@ Status RegistryService::handle_frame(const Frame& frame, const SessionBinding& b
       FenceRequest request;
       if (auto st = decode(frame.payload, request); !st.is_ok()) return st;
       if (auto st = check_envelope(request.envelope, binding); !st.is_ok()) return st;
+      if (!may_change(binding.kind)) {
+        return Status::make(Outcome::Refused, Reason::EligibilityNotAuthorization);
+      }
       std::lock_guard<std::mutex> guard(state_mutex_);
+      if (!store_failure_.is_ok()) return store_failure_;
       if (!state_.clock().advance()) {
         return Status::make(Outcome::Exhausted, Reason::CounterOverflow);
       }
@@ -466,9 +534,19 @@ Status RegistryService::handle_frame(const Frame& frame, const SessionBinding& b
       ReleaseRequest request;
       if (auto st = decode(frame.payload, request); !st.is_ok()) return st;
       if (auto st = check_envelope(request.envelope, binding); !st.is_ok()) return st;
+      if (!may_change(binding.kind)) {
+        return Status::make(Outcome::Refused, Reason::EligibilityNotAuthorization);
+      }
       std::lock_guard<std::mutex> guard(state_mutex_);
+      if (!store_failure_.is_ok()) return store_failure_;
       if (!state_.clock().advance()) {
         return Status::make(Outcome::Exhausted, Reason::CounterOverflow);
+      }
+      if (const EpochGrant* held = state_.lineage().find(request.grant);
+          held != nullptr && binding.kind == ClientKind::Coordinator &&
+          held->incarnation != binding.incarnation) {
+        // A coordinator gives back what it holds itself.
+        return Status::make(Outcome::Refused, Reason::StoreOwnerMismatch, request.grant.value());
       }
       ReleaseResponse response;
       response.status = state_.release(request, response, records, state_.clock().now());

@@ -18,7 +18,7 @@ namespace {
 struct TempDir {
   std::filesystem::path path;
   explicit TempDir(std::string_view name) {
-    path = std::filesystem::temp_directory_path() /
+    path = ::sbf::test::temp_root() /
            ("sbf-test-" + std::string(name) + "-" + std::to_string(counter()));
     std::error_code ec;
     std::filesystem::remove_all(path, ec);

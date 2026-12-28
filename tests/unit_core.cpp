@@ -126,7 +126,7 @@ SBF_TEST(canonical, round_trip_and_bounds) {
   CHECK_EQ(i.value(), std::uint64_t{9});
 
   // Trailing bytes are an error, not silently ignored.
-  auto consume_all = [](CanonicalReader& reader) {
+  auto consume_all = [](CanonicalReader& input) {
     std::uint8_t v8 = 0;
     std::uint16_t v16 = 0;
     std::uint32_t v32 = 0;
@@ -136,15 +136,15 @@ SBF_TEST(canonical, round_trip_and_bounds) {
     std::string text_value;
     std::string blob_value;
     Epoch epoch;
-    Status status = reader.u8(v8);
-    if (status.is_ok()) status = reader.u16(v16);
-    if (status.is_ok()) status = reader.u32(v32);
-    if (status.is_ok()) status = reader.u64(v64);
-    if (status.is_ok()) status = reader.i64(i64);
-    if (status.is_ok()) status = reader.boolean(flag);
-    if (status.is_ok()) status = reader.text(text_value);
-    if (status.is_ok()) status = reader.blob(blob_value);
-    if (status.is_ok()) status = reader.counter(epoch);
+    Status status = input.u8(v8);
+    if (status.is_ok()) status = input.u16(v16);
+    if (status.is_ok()) status = input.u32(v32);
+    if (status.is_ok()) status = input.u64(v64);
+    if (status.is_ok()) status = input.i64(i64);
+    if (status.is_ok()) status = input.boolean(flag);
+    if (status.is_ok()) status = input.text(text_value);
+    if (status.is_ok()) status = input.blob(blob_value);
+    if (status.is_ok()) status = input.counter(epoch);
     return status;
   };
   // The reader holds a view, so the backing buffer must outlive it: an owning

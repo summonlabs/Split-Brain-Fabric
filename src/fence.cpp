@@ -29,6 +29,14 @@ const ExtentFenceState* FenceTable::find(const ExtentId& extent) const noexcept 
   return &*it;
 }
 
+bool FenceTable::has_room_for(const Scope& scope) const noexcept {
+  std::size_t added = 0;
+  for (const auto& extent : scope.extents()) {
+    if (find(extent) == nullptr) ++added;
+  }
+  return extents_.size() + added <= limits::kMaxIndexedExtents;
+}
+
 Status FenceTable::adopt(const Scope& scope, FenceToken token, Epoch epoch,
                          IncarnationId incarnation, GrantId grant, Step now) {
   if (scope.empty()) return Status::make(Outcome::Invalid, Reason::EmptyExtentSet);
@@ -52,7 +60,7 @@ Status FenceTable::adopt(const Scope& scope, FenceToken token, Epoch epoch,
     }
   }
 
-  if (extents_.size() + scope.size() > limits::kMaxIndexedExtents) {
+  if (!has_room_for(scope)) {
     return Status::make(Outcome::Exhausted, Reason::BoundedTableFull, extents_.size());
   }
 
@@ -76,17 +84,27 @@ Status FenceTable::apply(const FenceRecord& record, const Scope& scope) {
   if (scope.empty()) return Status::make(Outcome::Invalid, Reason::EmptyExtentSet);
   if (record.token.is_none()) return Status::make(Outcome::Invalid, Reason::FenceTokenMissing);
 
+  if (!has_room_for(scope)) {
+    return Status::make(Outcome::Exhausted, Reason::BoundedTableFull, extents_.size());
+  }
+
+  // Everything that can refuse the record is asked before anything is changed.
+  for (const auto& extent : scope.extents()) {
+    if (const FenceToken high = high_water(extent); high > record.token) {
+      return Status::make(Outcome::Fenced, Reason::FenceTokenRegressed, high.value());
+    }
+  }
+  if (record.fenced_incarnation.is_set() && !incarnation_fenced(record.fenced_incarnation) &&
+      fenced_incarnations_.size() >= limits::kMaxDocumentItems) {
+    // A fenced incarnation that is not remembered could return.
+    return Status::make(Outcome::Exhausted, Reason::BoundedTableFull, fenced_incarnations_.size());
+  }
   if (records_.size() >= limits::kMaxFenceRecords) {
     // The fence history is bounded. Dropping the oldest *audit* record is safe
     // because the monotone high-water marks - not the history - are what carry
     // enforcement.
     records_.erase(records_.begin());
   }
-
-  if (extents_.size() + scope.size() > limits::kMaxIndexedExtents) {
-    return Status::make(Outcome::Exhausted, Reason::BoundedTableFull, extents_.size());
-  }
-
   for (const auto& extent : scope.extents()) {
     const auto it = std::lower_bound(extents_.begin(), extents_.end(), extent,
                                      [](const ExtentFenceState& s, const ExtentId& key) {
@@ -120,17 +138,22 @@ Status FenceTable::apply(const FenceRecord& record, const Scope& scope) {
     const auto it = std::lower_bound(fenced_incarnations_.begin(), fenced_incarnations_.end(),
                                      record.fenced_incarnation);
     if (it == fenced_incarnations_.end() || !(*it == record.fenced_incarnation)) {
-      if (fenced_incarnations_.size() < limits::kMaxFenceRecords) {
-        fenced_incarnations_.insert(it, record.fenced_incarnation);
-      }
+      fenced_incarnations_.insert(it, record.fenced_incarnation);
     }
   }
   if (!record.domain.empty() && record.fenced_epoch.is_set()) {
     const std::pair<std::string, std::uint64_t> key{record.domain.str(), record.fenced_epoch.value()};
     const auto it = std::lower_bound(fenced_epochs_.begin(), fenced_epochs_.end(), key);
     if (it == fenced_epochs_.end() || *it != key) {
-      if (fenced_epochs_.size() < limits::kMaxFenceRecords) {
-        fenced_epochs_.insert(it, key);
+      fenced_epochs_.insert(it, key);
+      if (fenced_epochs_.size() > limits::kMaxFenceRecords) {
+        // An epoch below a later one of its domain is refused as superseded anyway.
+        for (auto old = fenced_epochs_.begin(); std::next(old) != fenced_epochs_.end(); ++old) {
+          if (old->first == std::next(old)->first) {
+            fenced_epochs_.erase(old);
+            break;
+          }
+        }
       }
     }
   }

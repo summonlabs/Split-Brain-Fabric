@@ -1,5 +1,6 @@
 #include "sbf/net.hpp"
 
+#include <cerrno>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -11,8 +12,11 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -66,6 +70,27 @@ bool would_block(int error) noexcept {
   return error == WSAEWOULDBLOCK;
 #else
   return error == EAGAIN || error == EWOULDBLOCK;
+#endif
+}
+
+// A signal ended the call before it did anything.
+bool interrupted(int error) noexcept {
+#ifdef _WIN32
+  return error == WSAEINTR;
+#else
+  return error == EINTR;
+#endif
+}
+
+void set_blocking(raw_socket handle, bool blocking) noexcept {
+#ifdef _WIN32
+  u_long mode = blocking ? 0 : 1;
+  (void)::ioctlsocket(handle, static_cast<long>(FIONBIO), &mode);
+#else
+  const int flags = ::fcntl(handle, F_GETFL, 0);
+  if (flags >= 0) {
+    (void)::fcntl(handle, F_SETFL, blocking ? (flags & ~O_NONBLOCK) : (flags | O_NONBLOCK));
+  }
 #endif
 }
 
@@ -159,6 +184,15 @@ void Socket::shutdown() noexcept {
   shutdown_raw(to_raw(handle_));
 }
 
+void Socket::finish_sending() noexcept {
+  if (handle_ == -1) return;
+#ifdef _WIN32
+  ::shutdown(to_raw(handle_), SD_SEND);
+#else
+  ::shutdown(to_raw(handle_), SHUT_WR);
+#endif
+}
+
 bool Socket::set_nodelay(bool enabled) noexcept {
   if (handle_ == -1) return false;
   const int value = enabled ? 1 : 0;
@@ -176,35 +210,50 @@ bool Socket::set_reuse_address(bool enabled) noexcept {
 Status Socket::wait_readable(std::uint32_t milliseconds, bool& readable) noexcept {
   readable = false;
   if (handle_ == -1) return Status::make(Outcome::Closed, Reason::ConnectionClosed);
+#ifdef _WIN32
   fd_set set;
   FD_ZERO(&set);
   FD_SET(to_raw(handle_), &set);
   timeval timeout;
   timeout.tv_sec = static_cast<long>(milliseconds / 1000u);
   timeout.tv_usec = static_cast<long>((milliseconds % 1000u) * 1000u);
-#ifdef _WIN32
   const int rc = ::select(0, &set, nullptr, nullptr, &timeout);
 #else
-  const int rc = ::select(static_cast<int>(to_raw(handle_)) + 1, &set, nullptr, nullptr, &timeout);
+  // Not select(): its set ends at FD_SETSIZE, and a higher descriptor would write behind it.
+  pollfd entry{};
+  entry.fd = to_raw(handle_);
+  entry.events = POLLIN;
+  const int rc = ::poll(&entry, 1, static_cast<int>(milliseconds));
 #endif
   if (rc < 0) {
+    const int error = last_socket_error();
+    if (interrupted(error)) return Status::ok();
     return Status::make(Outcome::Unreachable, Reason::ConnectionClosed,
-                        static_cast<std::uint64_t>(last_socket_error()));
+                        static_cast<std::uint64_t>(error));
   }
-  readable = rc > 0 && FD_ISSET(to_raw(handle_), &set) != 0;
+  readable = rc > 0;
   return Status::ok();
 }
 
 Status Socket::write_all(std::string_view bytes) noexcept {
   if (handle_ == -1) return Status::make(Outcome::Closed, Reason::ConnectionClosed);
+#ifdef _WIN32
+  constexpr int kFlags = 0;
+#else
+  constexpr int kFlags = MSG_NOSIGNAL;  // a peer that left is an error here, not a signal
+#endif
   std::size_t sent = 0;
   while (sent < bytes.size()) {
-    const int chunk = static_cast<int>(
-        std::min<std::size_t>(bytes.size() - sent, static_cast<std::size_t>(1) << 20));
-    const int rc = ::send(to_raw(handle_), bytes.data() + sent, chunk, 0);
+    const std::size_t chunk =
+        std::min<std::size_t>(bytes.size() - sent, static_cast<std::size_t>(1) << 20);
+#ifdef _WIN32
+    const int rc = ::send(to_raw(handle_), bytes.data() + sent, static_cast<int>(chunk), kFlags);
+#else
+    const auto rc = ::send(to_raw(handle_), bytes.data() + sent, chunk, kFlags);
+#endif
     if (rc <= 0) {
       const int error = last_socket_error();
-      if (would_block(error)) continue;
+      if (would_block(error) || interrupted(error)) continue;
       return Status::make(Outcome::Unreachable, Reason::ConnectionClosed,
                           static_cast<std::uint64_t>(error));
     }
@@ -218,8 +267,13 @@ Status Socket::read_some(std::string& out, std::size_t max_bytes, std::size_t& b
   if (handle_ == -1) return Status::make(Outcome::Closed, Reason::ConnectionClosed);
   if (max_bytes == 0) return Status::ok();
   out.resize(max_bytes);
-  const int chunk = static_cast<int>(std::min<std::size_t>(max_bytes, static_cast<std::size_t>(1) << 20));
-  const int rc = ::recv(to_raw(handle_), out.data(), chunk, 0);
+  const std::size_t chunk = std::min<std::size_t>(max_bytes, static_cast<std::size_t>(1) << 20);
+#ifdef _WIN32
+  const int rc = ::recv(to_raw(handle_), out.data(), static_cast<int>(chunk), 0);
+#else
+  auto rc = ::recv(to_raw(handle_), out.data(), chunk, 0);
+  while (rc < 0 && interrupted(errno)) rc = ::recv(to_raw(handle_), out.data(), chunk, 0);
+#endif
   if (rc == 0) {
     out.clear();
     return Status::ok();  // orderly peer close
@@ -287,12 +341,13 @@ Status Listener::listen(const Endpoint& endpoint, Listener& out, std::uint32_t b
 #else
     socket.set_reuse_address(true);
 #endif
-    if (::bind(handle, candidate->ai_addr, static_cast<int>(candidate->ai_addrlen)) != 0) {
+    if (::bind(handle, candidate->ai_addr, static_cast<socklen_t>(candidate->ai_addrlen)) != 0) {
       continue;
     }
     if (::listen(handle, static_cast<int>(backlog)) != 0) {
       continue;
     }
+    set_blocking(handle, false);
     bound = std::move(socket);
     result = Status::ok();
     break;
@@ -320,43 +375,42 @@ Status Listener::listen(const Endpoint& endpoint, Listener& out, std::uint32_t b
 }
 
 Status Listener::accept(Socket& out) noexcept {
-  if (!socket_.valid()) return Status::make(Outcome::Closed, Reason::ConnectionClosed);
-  sockaddr_in peer{};
+  for (;;) {
+    // One bounded wait at a time: stop() gets the handle between two of them.
+    const std::lock_guard<std::mutex> guard(handle_mutex_);
+    if (stopping_.load() || !socket_.valid()) {
+      return Status::make(Outcome::Closed, Reason::ShutdownInProgress);
+    }
+    bool ready = false;
+    if (auto st = socket_.wait_readable(25, ready); !st.is_ok()) return st;
+    if (!ready) continue;
+    sockaddr_in peer{};
 #ifdef _WIN32
-  int peer_length = sizeof(peer);
+    int peer_length = sizeof(peer);
 #else
-  socklen_t peer_length = sizeof(peer);
+    socklen_t peer_length = sizeof(peer);
 #endif
-  const raw_socket handle =
-      ::accept(to_raw(socket_.handle()), reinterpret_cast<sockaddr*>(&peer), &peer_length);
-  if (handle == kInvalidSocket) {
-    if (stopping_.load()) return Status::make(Outcome::Closed, Reason::ShutdownInProgress);
-    return Status::make(Outcome::Unreachable, Reason::ConnectionClosed,
-                        static_cast<std::uint64_t>(last_socket_error()));
+    const raw_socket handle =
+        ::accept(to_raw(socket_.handle()), reinterpret_cast<sockaddr*>(&peer), &peer_length);
+    if (handle == kInvalidSocket) {
+      const int error = last_socket_error();
+      // The peer left again before it was accepted.
+      if (would_block(error) || interrupted(error)) continue;
+      return Status::make(Outcome::Unreachable, Reason::ConnectionClosed,
+                          static_cast<std::uint64_t>(error));
+    }
+    set_blocking(handle, true);
+    Socket accepted(from_raw(handle));
+    accepted.set_nodelay(true);
+    out = std::move(accepted);
+    return Status::ok();
   }
-  if (stopping_.load()) {
-    close_raw(handle);
-    return Status::make(Outcome::Closed, Reason::ShutdownInProgress);
-  }
-  Socket accepted(from_raw(handle));
-  accepted.set_nodelay(true);
-  out = std::move(accepted);
-  return Status::ok();
 }
 
 void Listener::stop() noexcept {
-  if (!socket_.valid()) return;
-  const bool already = stopping_.exchange(true);
-  if (already) return;
-  // Wake a thread parked in accept(): shut the listener down and connect to it
-  // once so that the parked accept() returns immediately. No polling and no
-  // timeouts are involved.
-  const Endpoint wake = endpoint_;
-  shutdown_raw(to_raw(socket_.handle()));
-  Socket probe;
-  if (connect(wake, probe).is_ok()) {
-    probe.close();
-  }
+  // accept() looks at the flag between its bounded waits and lets go of the handle there.
+  stopping_.store(true);
+  const std::lock_guard<std::mutex> guard(handle_mutex_);
   socket_.close();
 }
 
@@ -376,7 +430,7 @@ Status connect(const Endpoint& endpoint, Socket& out) noexcept {
     raw_socket handle = ::socket(candidate->ai_family, candidate->ai_socktype, candidate->ai_protocol);
     if (handle == kInvalidSocket) continue;
     Socket socket(from_raw(handle));
-    if (::connect(handle, candidate->ai_addr, static_cast<int>(candidate->ai_addrlen)) != 0) {
+    if (::connect(handle, candidate->ai_addr, static_cast<socklen_t>(candidate->ai_addrlen)) != 0) {
       continue;
     }
     socket.set_nodelay(true);

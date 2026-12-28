@@ -79,6 +79,7 @@ class FabricStore {
 
   std::filesystem::path path_;
   void* file_ = nullptr;
+  std::uint64_t log_bytes_ = 0;    // end of the last complete record
   StoreId store_id_;
   FenceTable fences_;
   std::vector<ExtentFenceState> owners_;   // sorted by extent

@@ -47,7 +47,7 @@ namespace {
 
 std::filesystem::path scratch(std::string_view name) {
   static std::uint64_t counter = 0;
-  const auto path = std::filesystem::temp_directory_path() /
+  const auto path = ::sbf::test::temp_root() /
                     ("sbf-mp-" + std::string(name) + "-" + std::to_string(++counter));
   std::error_code ec;
   std::filesystem::remove_all(path, ec);

@@ -99,6 +99,11 @@ class RegistryState {
                        Step now);
   Status define_policy(const ArbiterPolicy& policy, std::vector<JournalRecord>& out_records,
                        Step now);
+  // Puts the configured policy in force when the registry opens. The first one is recorded
+  // under its own generation. A later one that differs from the durable policy becomes its
+  // next generation, so that no evidence gathered under the old one carries over.
+  Status adopt_policy(const ArbiterPolicy& policy, std::vector<JournalRecord>& out_records,
+                      Step now);
 
   // Allocates an epoch and a fresh fence token, fence-adopting the scope. Every
   // open grant whose scope overlaps the requested scope - regardless of domain -
@@ -146,6 +151,13 @@ class RegistryState {
   std::uint64_t restart_fences() const noexcept { return restart_fences_; }
 
  private:
+  // What the registry last decided for an open grant. It is dynamic: never persisted, gone
+  // with the grant, with the policy and with the process.
+  struct LiveDecision {
+    Step valid_until;
+    Generation policy_generation;
+  };
+
   void remember_scope(const Scope& scope);
   bool has_scope(const Digest256& digest) const;
   Status emit(std::vector<JournalRecord>& out_records, RecordKind kind, std::string payload,
@@ -186,6 +198,8 @@ class RegistryState {
   std::uint64_t idempotency_hits_ = 0;
   std::uint64_t restart_fences_ = 0;
   RegistryPhase phase_ = RegistryPhase::Uninitialised;
+  bool policy_recorded_ = false;
+  std::map<GrantId, LiveDecision> decisions_;
 };
 
 // Executable registry service: owns a RegistryState, a durable Store and a
@@ -229,6 +243,9 @@ class RegistryService {
                       SessionBinding& binding_out);
   Status check_envelope(const RequestEnvelope& envelope, const SessionBinding& binding);
   Status append_records(std::vector<JournalRecord>& records);
+  // The first append that failed. The state in memory is ahead of the log from then on, so
+  // nothing more is decided or changed until the registry is opened again.
+  Status store_failure_;
   void release_session(SessionId session);
 
   RegistryConfig config_;
@@ -251,6 +268,9 @@ class RegistryService {
   // transition, never across a socket write and never across a callback.
   std::mutex state_mutex_;
   std::shared_ptr<internal::ConnectionHub> hub_;
+  // Held from open() until the service has stopped: two registries over one directory would
+  // each hand out tokens and epochs of their own.
+  std::shared_ptr<void> directory_lock_;
 };
 
 // Client side of the registry protocol. One connection, one session binding,
@@ -285,7 +305,7 @@ class RegistryClient {
  private:
   Status transact(MessageType type, const std::string& payload, MessageType expected,
                   std::string& response_payload);
-  Status read_frame(MessageType& type, std::string& payload);
+  Status read_frame(RequestId request, MessageType& type, std::string& payload);
   RequestEnvelope envelope() const;
 
   std::vector<Frame> pending_;

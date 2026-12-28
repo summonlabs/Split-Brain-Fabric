@@ -42,6 +42,16 @@ int main(int argc, char** argv) {
   cli::Options options;
   std::string error;
   if (!cli::parse(argc, argv, 1, options, error)) return cli::fail(error);
+  if (!cli::accept(options,
+                   {cli::flag_option("version"), cli::text_option("node"),
+                    cli::text_option("domain"), cli::text_option("scope"),
+                    cli::text_option("registry"), cli::text_option("operation"),
+                    cli::text_option("announce"), cli::list_option("witness-target"),
+                    cli::flag_option("require-quorum"), cli::flag_option("release"),
+                    cli::number_option("ops", 0, limits::kMaxBenchmarkOperations)},
+                   error)) {
+    return cli::fail(error);
+  }
 
   if (options.has("version")) {
     std::cout << build_description() << "\n";
@@ -68,7 +78,6 @@ int main(int argc, char** argv) {
   config.registry = registry;
   config.require_quorum = options.str("require-quorum", "true") == "true";
 
-  std::uint32_t index = 0;
   for (const auto& spec : options.all("witness-target")) {
     // <witness-id>:<fault-domain>@<host>:<port>
     const auto at = spec.find('@');
@@ -84,7 +93,6 @@ int main(int argc, char** argv) {
       return cli::fail("--witness-target contains an invalid identifier");
     }
     config.witnesses.emplace_back(*witness_id, *fault_domain, endpoint);
-    ++index;
   }
 
   const std::uint64_t operations = options.number("ops", 1);

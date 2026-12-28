@@ -31,7 +31,10 @@ void add_finding(AuditReport& report, Outcome outcome, Reason reason, std::strin
 }  // namespace
 
 bool succession_precedes(const MutationRecord& earlier, const MutationRecord& later) noexcept {
-  if (earlier.epoch != later.epoch) return earlier.epoch < later.epoch;
+  // Epochs count within one domain only; across domains the fence token orders authority.
+  if (earlier.domain == later.domain && earlier.epoch != later.epoch) {
+    return earlier.epoch < later.epoch;
+  }
   if (earlier.fence_token != later.fence_token) return earlier.fence_token < later.fence_token;
   return earlier.grant < later.grant;
 }
@@ -131,7 +134,8 @@ AuditReport audit_fabric_history(const std::vector<MutationRecord>& records) {
   report.mutually_exclusive_effect_history =
       report.token_regressions == 0 && report.foreign_owner_appends == 0 &&
       report.fence_escapes == 0 && report.sequence_gaps == 0;
-  if (!report.mutually_exclusive_effect_history && report.status.is_ok()) {
+  if ((!report.mutually_exclusive_effect_history || report.findings_total != 0) &&
+      report.status.is_ok()) {
     report.status = Status::make(report.outcome, Reason::InternalInvariantViolation,
                                  report.findings_total);
   }

@@ -9,25 +9,6 @@
 namespace sbf {
 namespace {
 
-bool claim_precedes(const AuthorityRequest& a, const AuthorityRequest& b) noexcept {
-  // Canonical preference: higher epoch first, then higher fence token, then
-  // domain id, then claim id. This is a total order over candidates and is
-  // independent of container order, discovery order and wall-clock time.
-  if (a.epoch != b.epoch) return a.epoch > b.epoch;
-  if (a.presented_fence_token != b.presented_fence_token) {
-    return a.presented_fence_token > b.presented_fence_token;
-  }
-  if (!(a.domain == b.domain)) return a.domain < b.domain;
-  return a.claim < b.claim;
-}
-
-bool mutually_exclusive(const AuthorityRequest& a, const AuthorityRequest& b) noexcept {
-  if (a.mode != AuthorityMode::ExclusiveMutation || b.mode != AuthorityMode::ExclusiveMutation) {
-    return false;
-  }
-  return a.scope.overlaps(b.scope);
-}
-
 void fail(AuthorityDecision& decision, AuthorityVerdict verdict, Outcome outcome, Reason reason,
           std::uint64_t aux = 0) {
   decision.verdict = verdict;
@@ -250,6 +231,13 @@ AuthorityDecision decide_authority(const AuthorityRequest& request, const Arbite
       return decision;
     }
     if (competing->epoch == request.epoch && competing->incarnation != request.incarnation) {
+      if (!view.policy->equal_epoch_conflict_is_fatal) {
+        // The policy only decides whether the conflict demands a fence. Neither side is
+        // authoritative while both claim the epoch.
+        fail(decision, AuthorityVerdict::Conflict, Outcome::Conflict, Reason::EqualEpochConflict,
+             competing->epoch.value());
+        return decision;
+      }
       if (view.policy->equal_epoch_conflict_is_fatal) {
         // Two incarnations claiming the same epoch for overlapping extents is
         // exactly the split brain. Both sides stay non-authoritative.
@@ -268,6 +256,13 @@ AuthorityDecision decide_authority(const AuthorityRequest& request, const Arbite
     if (competing->epoch < request.epoch) {
       // Lower epoch: this candidate supersedes it, but only after the incumbent
       // is durably fenced.
+      if (!view.policy->fence_lower_epoch_claimants && competing->active) {
+        // Nobody fences the incumbent under this policy, so it keeps its scope: two active
+        // exclusive holders of one extent are never both authoritative.
+        fail(decision, AuthorityVerdict::Conflict, Outcome::Conflict,
+             Reason::OverlappingExclusiveClaim, competing->epoch.value());
+        return decision;
+      }
       if (view.policy->fence_lower_epoch_claimants) {
         if (competing->active) {
           decision.must_fence.push_back(competing->claim);
@@ -309,8 +304,8 @@ AuthorityDecision decide_authority(const AuthorityRequest& request, const Arbite
   decision.verdict = AuthorityVerdict::Authoritative;
   decision.status = Status::ok();
   decision.valid_from = view.now;
-  decision.valid_until = assessment.lease_present ? assessment.lease_valid_until
-                                                  : Step{view.now.value() + view.policy->quorum.evidence_horizon_steps};
+  // Authority ends with the first of its evidence to expire.
+  decision.valid_until = assessment.earliest_valid_until;
   decision.revocable = true;
   std::sort(decision.must_fence.begin(), decision.must_fence.end());
   decision.must_fence.erase(std::unique(decision.must_fence.begin(), decision.must_fence.end()),
@@ -365,17 +360,17 @@ RevocationCheck check_revocation(const AuthorityDecision& decision, const Arbite
     return out;
   }
   for (const auto& competing : view.competing) {
+    // Whatever would have refused the decision when it was made revokes it now. A claim over
+    // other extents never does.
     if (competing.mode != AuthorityMode::ExclusiveMutation) continue;
-    if (competing.epoch <= decision.vector.epoch) continue;
-    if (competing.evidence_state != EvidenceState::Current) continue;
-    if (competing.domain == decision.vector.domain) continue;
-    if (!view.lineage->grants().empty()) {
-      // Scope overlap is decided against the decision's own scope, which the
-      // caller supplies through the view by way of the competing claim.
-      out.explanation.add(Reason::HigherEpochClaimant);
-    }
+    if (competing.claim == decision.claim || !decision.scope.overlaps(competing.scope)) continue;
+    if (competing.incarnation == decision.vector.incarnation) continue;
+    if (competing.epoch < decision.vector.epoch && !competing.active) continue;
     out.revoked = true;
-    out.reason = Reason::HigherEpochClaimant;
+    out.reason = competing.epoch > decision.vector.epoch    ? Reason::HigherEpochClaimant
+                 : competing.epoch == decision.vector.epoch ? Reason::EqualEpochConflict
+                                                            : Reason::CompensatingFenceRequired;
+    out.explanation.add(out.reason);
     return out;
   }
   return out;

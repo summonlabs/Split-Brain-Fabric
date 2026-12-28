@@ -88,6 +88,8 @@ struct StoreOpenOptions {
   // record. Complete-but-corrupt records always fail the open.
   bool allow_torn_tail_recovery = true;
   BootId opening_boot;
+  // Looks at the store without owning it: nothing is created, cut or appended.
+  bool read_only = false;
 };
 
 // Versioned, integrity-checked, transactionally replaced durable log.
@@ -139,6 +141,7 @@ class Store {
   std::filesystem::path snapshot_path_;
   StoreId store_id_;
   void* file_ = nullptr;  // std::FILE* kept opaque in the public header
+  std::uint64_t journal_bytes_ = 0;  // end of the last complete record
   Sequence last_sequence_;
   std::uint64_t records_appended_ = 0;
   bool torn_tail_recovered_ = false;

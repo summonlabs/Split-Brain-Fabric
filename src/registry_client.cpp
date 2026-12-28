@@ -16,6 +16,7 @@ Status RegistryClient::connect(const net::Endpoint& endpoint, const HelloRequest
   }
   decoder_.reset();
   pending_.clear();
+  requests_sent_ = 0;  // the bound counts within one session
 
   Frame frame;
   frame.header.type = MessageType::HelloRequest;
@@ -28,7 +29,7 @@ Status RegistryClient::connect(const net::Endpoint& endpoint, const HelloRequest
   }
   std::string response_payload;
   MessageType response_type = MessageType::Invalid;
-  if (auto st = read_frame(response_type, response_payload); !st.is_ok()) {
+  if (auto st = read_frame(frame.header.request_id, response_type, response_payload); !st.is_ok()) {
     last_failure_ = st;
     close();
     return st;
@@ -78,11 +79,17 @@ void RegistryClient::close() {
   connected_ = false;
 }
 
-Status RegistryClient::read_frame(MessageType& type, std::string& payload) {
+Status RegistryClient::read_frame(RequestId request, MessageType& type, std::string& payload) {
   for (;;) {
     if (!pending_.empty()) {
       Frame frame = std::move(pending_.front());
       pending_.erase(pending_.begin());
+      if (frame.header.request_id != request) {
+        // The answer to something else. Nothing on this stream can be matched any more.
+        connected_ = false;
+        return Status::make(Outcome::Invalid, Reason::RequestIdRegression,
+                            frame.header.request_id.value());
+      }
       type = frame.header.type;
       payload = std::move(frame.payload);
       return Status::ok();
@@ -127,7 +134,7 @@ Status RegistryClient::transact(MessageType type, const std::string& payload, Me
   binding_.accepted_requests.try_increment();
 
   MessageType response_type = MessageType::Invalid;
-  if (auto st = read_frame(response_type, response_payload); !st.is_ok()) {
+  if (auto st = read_frame(frame.header.request_id, response_type, response_payload); !st.is_ok()) {
     last_failure_ = st;
     return st;
   }

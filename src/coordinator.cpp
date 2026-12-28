@@ -108,6 +108,7 @@ Status Coordinator::acquire_authority(std::uint64_t requested_lease_steps, Epoch
   policy_ = response.policy;
   policy_generation_ = response.policy_generation;
   allocation_step_ = response.allocation_step;
+  evidence_step_ = allocation_step_;
   authority_ = true;
   epoch_out = epoch_;
   token_out = token_;
@@ -123,12 +124,12 @@ Status Coordinator::collect_evidence(Epoch epoch, IncarnationId incarnation, Fen
   }
   bundle.policy = policy_;
   bundle.policy_generation = policy_generation_;
-  bundle.as_of = allocation_step_;
+  bundle.as_of = evidence_step_;
   bundle.fence_generation = Generation{};
   for (auto& witness : config_.witnesses) {
     AttestResponse response;
     if (auto st = witness.attest(config_.domain, config_.scope, epoch, incarnation, token,
-                                 policy_generation_, allocation_step_, response);
+                                 policy_generation_, evidence_step_, response);
         !st.is_ok()) {
       continue;
     }
@@ -155,6 +156,9 @@ Status Coordinator::evaluate(Epoch epoch, IncarnationId incarnation, FenceToken 
   DecideResponse response;
   if (auto st = client_.decide(request, response); !st.is_ok()) return st;
   decision = response.decision;
+  // The registry's clock moves on with every request. Evidence that stays dated at the
+  // allocation would be too old after a while, however healthy the witnesses are.
+  if (decision.valid_from > evidence_step_) evidence_step_ = decision.valid_from;
   if (!response.status.is_ok()) return response.status;
   return Status::ok();
 }
@@ -169,7 +173,13 @@ Status Coordinator::mutate(std::string_view operation, std::uint64_t count,
 
   if (!authority_) {
     if (auto st = acquire_authority(0, epoch_, token_, grant_); !st.is_ok()) {
-      ++report.unreachable;
+      switch (classify(st)) {
+        case MutationOutcome::Unreachable: ++report.unreachable; break;
+        case MutationOutcome::Fenced: ++report.fenced; ++report.refused; break;
+        case MutationOutcome::Conflict: ++report.conflicts; ++report.refused; break;
+        case MutationOutcome::Unknown: ++report.unknown; ++report.refused; break;
+        default: ++report.refused; break;
+      }
       report.final_epoch = epoch_;
       report.final_token = token_;
       report.final_grant = grant_;
@@ -200,7 +210,7 @@ Status Coordinator::mutate(std::string_view operation, std::uint64_t count,
     } else {
       bundle.policy = policy_;
       bundle.policy_generation = policy_generation_;
-      bundle.as_of = allocation_step_;
+      bundle.as_of = evidence_step_;
     }
 
     AuthorityDecision decision;

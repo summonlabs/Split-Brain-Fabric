@@ -1,5 +1,7 @@
 #include "sbf/persistence.hpp"
 
+#include "file_io.hpp"
+
 #include <cstdio>
 #include <cstring>
 #include <system_error>
@@ -15,21 +17,8 @@
 namespace sbf {
 namespace {
 
-Status flush_to_disk(std::FILE* file) {
-  if (std::fflush(file) != 0) {
-    return Status::make(Outcome::Unreachable, Reason::EffectNotVerified, 1);
-  }
-#ifdef _WIN32
-  if (_commit(_fileno(file)) != 0) {
-    return Status::make(Outcome::Unreachable, Reason::EffectNotVerified, 2);
-  }
-#else
-  if (fsync(fileno(file)) != 0) {
-    return Status::make(Outcome::Unreachable, Reason::EffectNotVerified, 3);
-  }
-#endif
-  return Status::ok();
-}
+using internal::flush_to_disk;
+using internal::open_file;
 
 Status rename_replace(const std::filesystem::path& from, const std::filesystem::path& to) {
 #ifdef _WIN32
@@ -57,14 +46,20 @@ Status rename_replace(const std::filesystem::path& from, const std::filesystem::
 #else
   std::error_code ec;
   std::filesystem::rename(from, to, ec);
-  if (ec) return Status::make(Outcome::Unreachable, Reason::EffectNotVerified, ec.value());
+  if (ec) {
+    return Status::make(Outcome::Unreachable, Reason::EffectNotVerified,
+                        static_cast<std::uint64_t>(ec.value()));
+  }
+  // The new name is durable once its directory is.
+  const std::filesystem::path parent = to.has_parent_path() ? to.parent_path() : ".";
+  const int directory = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (directory >= 0) {
+    const int synced = ::fsync(directory);
+    ::close(directory);
+    if (synced != 0) return Status::make(Outcome::Unreachable, Reason::EffectNotVerified, 4);
+  }
   return Status::ok();
 #endif
-}
-
-void put_u16(std::string& out, std::uint16_t v) {
-  out.push_back(static_cast<char>(v & 0xFFu));
-  out.push_back(static_cast<char>((v >> 8) & 0xFFu));
 }
 
 void put_u32(std::string& out, std::uint32_t v) {
@@ -74,21 +69,11 @@ void put_u32(std::string& out, std::uint32_t v) {
   out.push_back(static_cast<char>((v >> 24) & 0xFFu));
 }
 
-void put_u64(std::string& out, std::uint64_t v) {
-  put_u32(out, static_cast<std::uint32_t>(v & 0xFFFFFFFFu));
-  put_u32(out, static_cast<std::uint32_t>((v >> 32) & 0xFFFFFFFFu));
-}
-
 std::uint32_t read_u32(const char* p) {
   return static_cast<std::uint32_t>(static_cast<std::uint8_t>(p[0])) |
          (static_cast<std::uint32_t>(static_cast<std::uint8_t>(p[1])) << 8) |
          (static_cast<std::uint32_t>(static_cast<std::uint8_t>(p[2])) << 16) |
          (static_cast<std::uint32_t>(static_cast<std::uint8_t>(p[3])) << 24);
-}
-
-std::uint64_t read_u64(const char* p) {
-  return static_cast<std::uint64_t>(read_u32(p)) |
-         (static_cast<std::uint64_t>(read_u32(p + 4)) << 32);
 }
 
 }  // namespace
@@ -318,7 +303,8 @@ Status ensure_directory(const std::filesystem::path& dir) {
     return Status::ok();
   }
   std::filesystem::create_directories(dir, ec);
-  if (ec) return Status::make(Outcome::Unreachable, Reason::StoreNotFound, ec.value());
+  if (ec) return Status::make(Outcome::Unreachable, Reason::StoreNotFound,
+                              static_cast<std::uint64_t>(ec.value()));
   return Status::ok();
 }
 
@@ -326,10 +312,17 @@ Status read_file_bounded(const std::filesystem::path& path, std::uint64_t max_by
                          std::string& out) {
   std::error_code ec;
   const auto size = std::filesystem::file_size(path, ec);
-  if (ec) return Status::make(Outcome::NotFound, Reason::StoreNotFound);
+  if (ec) {
+    bool present = false;
+    if (auto st = internal::file_present(path, present); !st.is_ok()) return st;
+    return present ? Status::make(Outcome::Unreachable, Reason::StoreNotFound,
+                                  static_cast<std::uint64_t>(ec.value()))
+                   : Status::make(Outcome::NotFound, Reason::StoreNotFound);
+  }
   if (size > max_bytes) return Status::make(Outcome::Invalid, Reason::ImpossibleLength, size);
-  std::FILE* file = std::fopen(path.string().c_str(), "rb");
-  if (file == nullptr) return Status::make(Outcome::NotFound, Reason::StoreNotFound);
+  std::FILE* file = open_file(path, "rb");
+  // It is there and cannot be read, which is not the same as missing.
+  if (file == nullptr) return Status::make(Outcome::Unreachable, Reason::StoreNotFound);
   out.resize(static_cast<std::size_t>(size));
   const std::size_t read = out.empty() ? 0 : std::fread(out.data(), 1, out.size(), file);
   std::fclose(file);
@@ -340,7 +333,8 @@ Status read_file_bounded(const std::filesystem::path& path, std::uint64_t max_by
 Status remove_file_if_exists(const std::filesystem::path& path) {
   std::error_code ec;
   std::filesystem::remove(path, ec);
-  if (ec) return Status::make(Outcome::Unreachable, Reason::StoreNotFound, ec.value());
+  if (ec) return Status::make(Outcome::Unreachable, Reason::StoreNotFound,
+                              static_cast<std::uint64_t>(ec.value()));
   return Status::ok();
 }
 
@@ -348,7 +342,7 @@ Status atomic_write_file(const std::filesystem::path& target, std::string_view b
   std::filesystem::path staging = target;
   staging += ".staging";
   {
-    std::FILE* file = std::fopen(staging.string().c_str(), "wb");
+    std::FILE* file = open_file(staging, "wb");
     if (file == nullptr) return Status::make(Outcome::Unreachable, Reason::StoreNotFound);
     const std::size_t written =
         bytes.empty() ? 0 : std::fwrite(bytes.data(), 1, bytes.size(), file);
@@ -378,6 +372,7 @@ Store::Store(Store&& other) noexcept
       snapshot_path_(std::move(other.snapshot_path_)),
       store_id_(std::move(other.store_id_)),
       file_(other.file_),
+      journal_bytes_(other.journal_bytes_),
       last_sequence_(other.last_sequence_),
       records_appended_(other.records_appended_),
       torn_tail_recovered_(other.torn_tail_recovered_) {
@@ -392,6 +387,7 @@ Store& Store::operator=(Store&& other) noexcept {
     snapshot_path_ = std::move(other.snapshot_path_);
     store_id_ = std::move(other.store_id_);
     file_ = other.file_;
+    journal_bytes_ = other.journal_bytes_;
     last_sequence_ = other.last_sequence_;
     records_appended_ = other.records_appended_;
     torn_tail_recovered_ = other.torn_tail_recovered_;
@@ -400,10 +396,39 @@ Store& Store::operator=(Store&& other) noexcept {
   return *this;
 }
 
+namespace {
+
+// Whether the bytes are the beginning of a record that does not end in them.
+bool begins_record(std::string_view bytes) {
+  CanonicalReader reader(bytes);
+  std::uint16_t kind = 0;
+  std::uint64_t number = 0;
+  Outcome outcome = Outcome::Ok;
+  Reason reason = Reason::None;
+  std::string payload;
+  Status st = reader.u16(kind);
+  if (st.is_ok() && !record_kind_valid(kind)) return false;
+  if (st.is_ok()) st = reader.u64(number);
+  if (st.is_ok()) st = reader.u64(number);
+  if (st.is_ok()) st = reader.outcome(outcome);
+  if (st.is_ok()) st = reader.reason(reason);
+  if (st.is_ok()) st = reader.u64(number);
+  if (st.is_ok()) st = reader.blob(payload);
+  return !st.is_ok() && st.reason == Reason::TruncatedFrame;
+}
+
+}  // namespace
+
 Status Store::open(const std::filesystem::path& directory, const StoreId& store_id,
                    const StoreOpenOptions& options, Store& out, StoreRecoveryReport& report) {
   if (store_id.empty()) return Status::make(Outcome::Invalid, Reason::EmptyValue);
-  if (auto st = ensure_directory(directory); !st.is_ok()) return st;
+  if (options.read_only) {
+    bool present = false;
+    if (auto st = internal::file_present(directory, present); !st.is_ok()) return st;
+    if (!present) return Status::make(Outcome::NotFound, Reason::StoreNotFound);
+  } else if (auto st = ensure_directory(directory); !st.is_ok()) {
+    return st;
+  }
 
   Store store;
   store.directory_ = directory;
@@ -412,10 +437,19 @@ Status Store::open(const std::filesystem::path& directory, const StoreId& store_
   store.store_id_ = store_id;
 
   const std::filesystem::path header_path = directory / "sbf.store";
-  std::error_code ec;
-  const bool header_exists = std::filesystem::exists(header_path, ec);
+  bool header_exists = false;
+  bool snapshot_exists = false;
+  bool journal_exists = false;
+  if (auto st = internal::file_present(header_path, header_exists); !st.is_ok()) return st;
+  if (auto st = internal::file_present(store.snapshot_path_, snapshot_exists); !st.is_ok()) return st;
+  if (auto st = internal::file_present(store.journal_path_, journal_exists); !st.is_ok()) return st;
   if (!header_exists) {
-    if (!options.create_if_missing) {
+    // The header is written before anything else: records without it belong to no store that
+    // could be named.
+    if (snapshot_exists || journal_exists) {
+      return Status::make(Outcome::Corrupt, Reason::StoreNotFound);
+    }
+    if (!options.create_if_missing || options.read_only) {
       return Status::make(Outcome::NotFound, Reason::StoreNotFound);
     }
     StoreHeader header;
@@ -438,7 +472,7 @@ Status Store::open(const std::filesystem::path& directory, const StoreId& store_
 
   // ---- snapshot --------------------------------------------------------------
   Sequence snapshot_covers;
-  if (std::filesystem::exists(store.snapshot_path_, ec)) {
+  if (snapshot_exists) {
     std::string bytes;
     if (auto st = read_file_bounded(store.snapshot_path_, limits::kMaxSnapshotBytes + 4096, bytes);
         !st.is_ok()) {
@@ -466,7 +500,7 @@ Status Store::open(const std::filesystem::path& directory, const StoreId& store_
 
   // ---- journal ---------------------------------------------------------------
   std::uint64_t expected = snapshot_covers.value() + 1;
-  if (std::filesystem::exists(store.journal_path_, ec)) {
+  if (journal_exists) {
     std::string bytes;
     if (auto st = read_file_bounded(store.journal_path_, limits::kMaxFabricStoreBytes, bytes);
         !st.is_ok()) {
@@ -491,6 +525,13 @@ Status Store::open(const std::filesystem::path& directory, const StoreId& store_
         return Status::make(Outcome::Corrupt, Reason::ImpossibleLength, length);
       }
       if (bytes.size() - offset - kRecordPrefixBytes < length) {
+        // A torn record is the beginning of one. When the bytes already hold a whole record,
+        // or cannot begin one, the length is damaged, and what follows it is not a tail.
+        const std::string_view rest(bytes.data() + offset + kRecordPrefixBytes,
+                                    bytes.size() - offset - kRecordPrefixBytes);
+        if (!begins_record(rest)) {
+          return Status::make(Outcome::Corrupt, Reason::ImpossibleLength, length);
+        }
         if (!options.allow_torn_tail_recovery) {
           return Status::make(Outcome::Corrupt, Reason::TornTail, offset);
         }
@@ -522,24 +563,19 @@ Status Store::open(const std::filesystem::path& directory, const StoreId& store_
       offset += kRecordPrefixBytes + length;
       good_end = offset;
     }
-    if (report.torn_tail_recovered) {
-      // Durable, reported truncation of a genuinely partial trailing record.
-      std::FILE* file = std::fopen(store.journal_path_.string().c_str(), "r+b");
-      if (file == nullptr) return Status::make(Outcome::Unreachable, Reason::StoreNotFound);
-#ifdef _WIN32
-      const int rc = _chsize_s(_fileno(file), static_cast<long long>(good_end));
-#else
-      const int rc = ftruncate(fileno(file), static_cast<off_t>(good_end));
-#endif
-      std::fclose(file);
-      if (rc != 0) return Status::make(Outcome::Unreachable, Reason::EffectNotVerified);
+    store.journal_bytes_ = good_end;
+    if (good_end != bytes.size()) {
+      if (!options.read_only) {
+        if (auto st = internal::cut_file(store.journal_path_, good_end); !st.is_ok()) return st;
+      }
       store.torn_tail_recovered_ = true;
     }
   }
 
-  std::FILE* journal = std::fopen(store.journal_path_.string().c_str(), "ab");
-  if (journal == nullptr) return Status::make(Outcome::Unreachable, Reason::StoreNotFound);
-  store.file_ = journal;
+  if (!options.read_only) {
+    store.file_ = open_file(store.journal_path_, "ab");
+    if (store.file_ == nullptr) return Status::make(Outcome::Unreachable, Reason::StoreNotFound);
+  }
   out = std::move(store);
   return Status::ok();
 }
@@ -560,16 +596,15 @@ Status Store::append(const JournalRecord& record) {
   put_u32(prefix, static_cast<std::uint32_t>(payload.size()));
   put_u32(prefix, crc32c(payload));
 
-  auto* file = static_cast<std::FILE*>(file_);
-  if (std::fwrite(prefix.data(), 1, prefix.size(), file) != prefix.size()) {
-    return Status::make(Outcome::Unreachable, Reason::EffectNotVerified);
+  prefix.append(payload);
+  if (journal_bytes_ + prefix.size() > limits::kMaxFabricStoreBytes) {
+    // A longer journal would be refused when it is read again.
+    return Status::make(Outcome::Exhausted, Reason::ResourceExhausted, journal_bytes_);
   }
-  if (std::fwrite(payload.data(), 1, payload.size(), file) != payload.size()) {
-    return Status::make(Outcome::Unreachable, Reason::EffectNotVerified);
+  // The record is durable before the in-memory state is told about it.
+  if (auto st = internal::append_whole(journal_path_, file_, prefix, journal_bytes_); !st.is_ok()) {
+    return st;
   }
-  // Append/flush ordering: a record is only reported durable after the bytes are
-  // flushed to the operating system and forced to stable storage.
-  if (auto st = flush_to_disk(file); !st.is_ok()) return st;
   last_sequence_ = record.sequence;
   ++records_appended_;
   return Status::ok();
@@ -604,19 +639,19 @@ Status Store::checkpoint(std::string_view state_blob, Sequence covers_sequence, 
   if (auto st = flush_to_disk(static_cast<std::FILE*>(file_)); !st.is_ok()) return st;
   std::fclose(static_cast<std::FILE*>(file_));
   file_ = nullptr;
-  if (auto st = atomic_write_file(journal_path_, std::string_view{}); !st.is_ok()) {
-    return st;
-  }
-  std::FILE* journal = std::fopen(journal_path_.string().c_str(), "ab");
-  if (journal == nullptr) return Status::make(Outcome::Unreachable, Reason::StoreNotFound);
-  file_ = journal;
+  // The snapshot is in place and covers every record of the journal, so an old journal that
+  // cannot be replaced now does no harm: what it holds is skipped, and appending goes on.
+  if (atomic_write_file(journal_path_, std::string_view{}).is_ok()) journal_bytes_ = 0;
+  file_ = open_file(journal_path_, "ab");
+  if (file_ == nullptr) return Status::make(Outcome::Unreachable, Reason::StoreNotFound);
   last_sequence_ = covers_sequence;
   return Status::ok();
 }
 
 Status Store::replay(const std::function<Status(const JournalRecord&)>& visitor) const {
-  std::error_code ec;
-  if (!std::filesystem::exists(journal_path_, ec)) return Status::ok();
+  bool present = false;
+  if (auto st = internal::file_present(journal_path_, present); !st.is_ok()) return st;
+  if (!present) return Status::ok();
   std::string bytes;
   std::uint64_t bound = limits::kMaxFabricStoreBytes;
   if (auto st = read_file_bounded(journal_path_, bound, bytes); !st.is_ok()) return st;
@@ -642,10 +677,9 @@ Status Store::replay(const std::function<Status(const JournalRecord&)>& visitor)
 }
 
 Status Store::load_snapshot(std::string& blob, SnapshotHeader& header) const {
-  std::error_code ec;
-  if (!std::filesystem::exists(snapshot_path_, ec)) {
-    return Status::make(Outcome::NotFound, Reason::StoreNotFound);
-  }
+  bool present = false;
+  if (auto st = internal::file_present(snapshot_path_, present); !st.is_ok()) return st;
+  if (!present) return Status::make(Outcome::NotFound, Reason::StoreNotFound);
   std::string bytes;
   if (auto st = read_file_bounded(snapshot_path_, limits::kMaxSnapshotBytes + 4096, bytes);
       !st.is_ok()) {

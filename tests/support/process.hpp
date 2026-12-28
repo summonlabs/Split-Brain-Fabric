@@ -15,6 +15,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -94,6 +95,7 @@ class Process {
     if (output != nullptr) CloseHandle(output);
     if (!ok) return false;
     CloseHandle(info.hThread);
+    bind_to_this_process(info.hProcess);
     process_ = info.hProcess;
     return true;
 #else
@@ -102,9 +104,17 @@ class Process {
     for (const auto& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
     argv.push_back(nullptr);
     pid_t pid = -1;
-    if (posix_spawn(&pid, executable.c_str(), nullptr, nullptr, argv.data(), environ) != 0) {
-      return false;
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    if (!output_path.empty()) {
+      posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, output_path.c_str(),
+                                       O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
     }
+    const int spawned =
+        posix_spawn(&pid, executable.c_str(), &actions, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (spawned != 0) return false;
     pid_ = pid;
     return true;
 #endif
@@ -166,6 +176,23 @@ class Process {
   }
 
  private:
+#ifdef _WIN32
+  // The job ends every child together with this process, however this process ends.
+  static void bind_to_this_process(HANDLE child) {
+    static const HANDLE job = [] {
+      const HANDLE created = CreateJobObjectA(nullptr, nullptr);
+      if (created != nullptr) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        (void)SetInformationJobObject(created, JobObjectExtendedLimitInformation, &limits,
+                                      sizeof(limits));
+      }
+      return created;
+    }();
+    if (job != nullptr) (void)AssignProcessToJobObject(job, child);
+  }
+#endif
+
   static std::string quote(const std::string& value) {
     std::string out = "\"";
     for (const char c : value) {

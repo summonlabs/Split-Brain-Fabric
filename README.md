@@ -203,7 +203,12 @@ any of them into current authority.
 4. closes every previously open grant as `INTERRUPTED` and fences its
    incarnation and epoch, emitting a durable interrupt mark;
 5. ends the previous boot as interrupted and opens a new boot with a strictly
-   greater incarnation.
+   greater incarnation;
+6. puts the configured policy in force. A policy that differs from the durable one
+   becomes its next generation, so nothing attested under the old one counts.
+
+Before all of this the registry takes the store directory for itself; a second
+registry over the same directory is refused.
 
 A grant that was open when the process died is therefore never resumed: it is
 fenced, marked, and visible to the offline auditor.
@@ -312,7 +317,7 @@ boundary, then hand over to a successor and audit the result. It prints
 
 ## 10. Test and proof suite
 
-`ctest` runs eleven suites. There is no timeout anywhere: a hanging test is a
+`ctest` runs eleven suites and the contract suites. There is no timeout anywhere: a hanging test is a
 defect to diagnose, not something to hide behind a watchdog.
 
 | Suite | What it proves |
@@ -328,6 +333,7 @@ defect to diagnose, not something to hide behind a watchdog.
 | `sbf-test-scale` | planner node counts across scales, overlap computation cost ratio, durable append cost, bounded retained state, witness subject-table exhaustion |
 | `sbf-test-multiprocess` | **real processes, real loopback sockets**: competition, hard kill and controlled succession, partition, registry hard kill and restart |
 | `sbf-test-install-consumer` | install, `find_package` from the installed prefix, build, link, run |
+| `test_contract_*` | one case for each promise that was once broken, one executable for each subject: arbiter, lineage, store, registry, service, coordinator, tools; `--case NAME` runs a single case |
 
 Property suites print their deterministic seed and accept `--seed` and
 `--filter=` for exact reproduction.

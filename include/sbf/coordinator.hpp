@@ -114,6 +114,7 @@ class Coordinator {
   PolicyId policy_;
   Generation policy_generation_;
   Step allocation_step_;
+  Step evidence_step_;  // latest registry step this process knows; evidence is dated by it
   CoordinatorReport report_;
   bool authority_ = false;
 };

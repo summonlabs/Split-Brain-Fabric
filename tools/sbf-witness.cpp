@@ -46,6 +46,15 @@ int main(int argc, char** argv) {
   cli::Options options;
   std::string error;
   if (!cli::parse(argc, argv, 1, options, error)) return cli::fail(error);
+  if (!cli::accept(options,
+                   {cli::flag_option("version"), cli::text_option("id"),
+                    cli::text_option("fault-domain"), cli::text_option("host"),
+                    cli::text_option("announce"), cli::number_option("port", 0, 65535),
+                    cli::number_option("horizon", 1, limits::kMaxLeaseHorizonSteps),
+                    cli::number_option("max-subjects", 1, 65536)},
+                   error)) {
+    return cli::fail(error);
+  }
 
   if (options.has("version")) {
     std::cout << build_description() << "\n";

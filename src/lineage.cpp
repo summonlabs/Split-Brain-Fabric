@@ -28,19 +28,21 @@ Status LineageTable::open_grant(EpochGrant grant) {
   if (find(grant.id) != nullptr) {
     return Status::make(Outcome::AlreadyExists, Reason::DuplicateEntry, grant.id.value());
   }
+  if (open_grant_for(grant.domain, grant.scope) != nullptr) {
+    return Status::make(Outcome::Conflict, Reason::OverlappingExclusiveClaim, grant.id.value());
+  }
   const Epoch highest = max_epoch(grant.domain);
-  if (grant.epoch < highest) {
+  if (grant.epoch <= highest) {
     // An epoch may never be reopened: that would let a superseded generation
     // return to authority through replay.
     return Status::make(Outcome::Stale, Reason::EpochRegression, highest.value());
   }
-  if (open_grant_for(grant.domain, grant.scope) != nullptr) {
-    return Status::make(Outcome::Conflict, Reason::OverlappingExclusiveClaim, grant.id.value());
-  }
 
   while (grants_.size() >= limits::kMaxLineageEntries) {
-    const auto victim = std::find_if(grants_.begin(), grants_.end(), [](const EpochGrant& g) {
-      return g.state != GrantState::Open;
+    // The newest grant of a domain stays: it is what the next epoch of the domain is
+    // counted from.
+    const auto victim = std::find_if(grants_.begin(), grants_.end(), [this](const EpochGrant& g) {
+      return g.state != GrantState::Open && g.epoch < max_epoch(g.domain);
     });
     if (victim == grants_.end()) {
       return Status::make(Outcome::Exhausted, Reason::BoundedTableFull, grants_.size());
@@ -184,7 +186,7 @@ Status LineageTable::import(const std::vector<EpochGrant>& grants,
       return Status::make(Outcome::Corrupt, Reason::DuplicateEntry, grant.id.value());
     }
     auto& top = highest[grant.domain.str()];
-    if (grant.epoch.value() < top) {
+    if (grant.epoch.value() <= top) {
       return Status::make(Outcome::Corrupt, Reason::EpochRegression, grant.epoch.value());
     }
     top = grant.epoch.value();
@@ -218,7 +220,7 @@ Status LineageTable::validate() const noexcept {
       return Status::make(Outcome::Corrupt, Reason::DuplicateEntry, grant.id.value());
     }
     auto& top = highest[grant.domain.str()];
-    if (grant.epoch.value() < top) {
+    if (grant.epoch.value() <= top) {
       return Status::make(Outcome::Corrupt, Reason::EpochRegression, grant.epoch.value());
     }
     top = grant.epoch.value();
@@ -252,30 +254,57 @@ ReconciliationResult reconcile(const std::vector<EpochGrant>& local,
       return result;
     }
   }
+  const auto surface = [&result](const EpochGrant& ours, const EpochGrant& theirs) {
+    ReconciliationConflict conflict;
+    conflict.scope = ours.scope;
+    conflict.domain = ours.domain;
+    conflict.local_epoch = ours.epoch;
+    conflict.remote_epoch = theirs.epoch;
+    conflict.local_incarnation = ours.incarnation;
+    conflict.remote_incarnation = theirs.incarnation;
+    conflict.kind = ReconciliationKind::Divergent;
+    conflict.reason = Reason::LineageDivergence;
+    if (result.conflicts.size() < limits::kMaxReconcileConflicts) {
+      result.conflicts.push_back(conflict);
+    } else {
+      ++result.conflicts_dropped;
+    }
+  };
+  std::set<std::uint64_t> remote_ids;
   for (const auto& grant : remote) {
+    if (!remote_ids.insert(grant.id.value()).second) {
+      result.status = Status::make(Outcome::Corrupt, Reason::DuplicateEntry, grant.id.value());
+      result.outcome = Outcome::Corrupt;
+      return result;
+    }
+    // Two histories also diverge when they gave one epoch of a domain, or one fence token,
+    // to different holders.
+    for (const auto& ours : local) {
+      if (ours.id == grant.id) continue;
+      const bool same_holder = ours.domain == grant.domain && ours.epoch == grant.epoch &&
+                               ours.incarnation == grant.incarnation;
+      const bool same_place = (ours.domain == grant.domain && ours.epoch == grant.epoch) ||
+                              ours.fence_token == grant.fence_token;
+      if (same_place && !same_holder) {
+        surface(ours, grant);
+      }
+    }
     const auto it = by_id.find(grant.id.value());
     if (it == by_id.end()) {
       by_id.insert({grant.id.value(), grant});
       continue;
     }
-    const EpochGrant& existing = it->second;
+    EpochGrant& existing = it->second;
     if (!(existing.domain == grant.domain) || !(existing.scope == grant.scope) ||
         existing.epoch != grant.epoch || existing.incarnation != grant.incarnation ||
         existing.fence_token != grant.fence_token) {
-      ReconciliationConflict conflict;
-      conflict.scope = existing.scope;
-      conflict.domain = existing.domain;
-      conflict.local_epoch = existing.epoch;
-      conflict.remote_epoch = grant.epoch;
-      conflict.local_incarnation = existing.incarnation;
-      conflict.remote_incarnation = grant.incarnation;
-      conflict.kind = ReconciliationKind::Divergent;
-      conflict.reason = Reason::LineageDivergence;
-      if (result.conflicts.size() < limits::kMaxReconcileConflicts) {
-        result.conflicts.push_back(conflict);
-      } else {
-        ++result.conflicts_dropped;
-      }
+      // The same durable grant id describes different facts. Both histories are kept.
+      surface(existing, grant);
+    } else if (existing.state == GrantState::Open && grant.state != GrantState::Open) {
+      // One side has seen the grant end. It never becomes open again.
+      existing = grant;
+    } else if (grant.state != GrantState::Open && existing.state != grant.state) {
+      surface(existing, grant);
     }
   }
 

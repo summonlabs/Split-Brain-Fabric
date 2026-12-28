@@ -84,7 +84,8 @@ Status parse_quorum(const cli::Options& options, QuorumProfile& profile, std::st
     profile.mode = QuorumMode::UnanimousWitnesses;
   } else if (mode.rfind("threshold:", 0) == 0) {
     std::uint64_t value = 0;
-    if (!text::parse_u64(mode.substr(10), value).is_ok()) {
+    if (!text::parse_u64(mode.substr(10), value).is_ok() ||
+        value > limits::kMaxWitnessesPerProfile) {
       error = "invalid --quorum threshold";
       return Status::make(Outcome::Invalid, Reason::ValueOutOfRange);
     }
@@ -106,6 +107,21 @@ int main(int argc, char** argv) {
   cli::Options options;
   std::string error;
   if (!cli::parse(argc, argv, 1, options, error)) return cli::fail(error);
+  const std::uint64_t max_steps = limits::kMaxLeaseHorizonSteps;
+  if (!cli::accept(options,
+                   {cli::flag_option("version"), cli::text_option("store"), cli::text_option("node"),
+                    cli::text_option("dir"), cli::text_option("host"),
+                    cli::text_option("announce"), cli::text_option("policy"),
+                    cli::text_option("quorum"), cli::list_option("witness"),
+                    cli::list_option("define"), cli::number_option("port", 0, 65535),
+                    cli::number_option("lease-horizon", 1, max_steps),
+                    cli::number_option("checkpoint-every", 1, ~std::uint64_t{0}),
+                    cli::number_option("min-fault-domains", 1, limits::kMaxWitnessesPerProfile),
+                    cli::number_option("evidence-horizon", 1, max_steps),
+                    cli::flag_option("require-lease"), cli::flag_option("allow-non-overlap")},
+                   error)) {
+    return cli::fail(error);
+  }
 
   if (options.has("version")) {
     std::cout << build_description() << "\n";
@@ -142,14 +158,7 @@ int main(int argc, char** argv) {
 
   const std::filesystem::path directory = options.str("dir", "sbf-registry-state");
 
-  RegistryService service;
-  StoreRecoveryReport report;
-  if (auto st = service.open(config, directory, report); !st.is_ok()) {
-    return cli::fail("open failed: " + sbf::to_string(st));
-  }
-
-  // Domain definitions requested on the command line:
-  //   --define <domain>:<node>:<policy>:<extent>[,<extent>...]
+  std::vector<DomainDefinition> definitions;
   for (const auto& spec : options.all("define")) {
     const auto at = spec.find(':');
     const auto at2 = at == std::string::npos ? std::string::npos : spec.find(':', at + 1);
@@ -170,14 +179,28 @@ int main(int argc, char** argv) {
     if (auto st = Scope::parse(spec.substr(at3 + 1), definition.scope); !st.is_ok()) {
       return cli::fail("--define scope: " + sbf::to_string(st));
     }
+    definitions.push_back(definition);
+  }
+
+  // The definitions are read and the port is taken before the store is opened: opening
+  // records a new boot, and a start that cannot serve leaves the store as it was.
+  RegistryService service;
+  if (auto st = service.bind(endpoint); !st.is_ok()) {
+    return cli::fail("bind failed: " + sbf::to_string(st));
+  }
+  StoreRecoveryReport report;
+  if (auto st = service.open(config, directory, report); !st.is_ok()) {
+    return cli::fail("open failed: " + sbf::to_string(st));
+  }
+
+  // Domain definitions requested on the command line:
+  //   --define <domain>:<node>:<policy>:<extent>[,<extent>...]
+  for (const auto& definition : definitions) {
     if (auto st = service.define_domain(definition); !st.is_ok()) {
       return cli::fail("--define failed: " + sbf::to_string(st));
     }
   }
 
-  if (auto st = service.bind(endpoint); !st.is_ok()) {
-    return cli::fail("bind failed: " + sbf::to_string(st));
-  }
   service.start();
   if (!cli::announce(options.str("announce"), service.endpoint().to_string(), current_pid())) {
     return cli::fail("could not write --announce file");

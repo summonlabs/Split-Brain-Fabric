@@ -78,6 +78,9 @@ class FenceTable {
   Generation generation() const noexcept { return generation_; }
   void bump_generation() noexcept { generation_.try_increment(); }
 
+  // Whether the table can take these extents, those it already holds not counted again.
+  bool has_room_for(const Scope& scope) const noexcept;
+
   Status validate() const noexcept;
   std::size_t size() const noexcept { return extents_.size(); }
 

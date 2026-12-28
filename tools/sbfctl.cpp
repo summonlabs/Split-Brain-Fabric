@@ -151,6 +151,7 @@ int cmd_audit(const cli::Options& options) {
   StoreOpenOptions open_options;
   open_options.create_if_missing = false;
   open_options.allow_torn_tail_recovery = true;
+  open_options.read_only = true;  // an audit leaves the store exactly as it found it
   Store store;
   StoreRecoveryReport report;
   if (auto st = Store::open(directory, *store_id, open_options, store, report); !st.is_ok()) {
@@ -166,7 +167,11 @@ int cmd_audit(const cli::Options& options) {
   std::string blob;
   SnapshotHeader header;
   Sequence covers;
-  if (store.load_snapshot(blob, header).is_ok()) {
+  const Status loaded = store.load_snapshot(blob, header);
+  if (!loaded.is_ok() && loaded.outcome != Outcome::NotFound) {
+    return cli::fail("snapshot rejected: " + sbf::to_string(loaded));
+  }
+  if (loaded.is_ok()) {
     if (auto st = state.deserialize(blob); !st.is_ok()) {
       return cli::fail("snapshot rejected: " + sbf::to_string(st));
     }
@@ -182,12 +187,23 @@ int cmd_audit(const cli::Options& options) {
   }
 
   FabricStore fabric;
-  if (auto st = FabricStore::open(directory, *store_id, open_options, fabric, report); !st.is_ok()) {
+  StoreRecoveryReport effects;
+  if (auto st = FabricStore::open(directory, *store_id, open_options, fabric, effects); !st.is_ok()) {
     return cli::fail("fabric open failed: " + sbf::to_string(st));
+  }
+  report.torn_tail_recovered = report.torn_tail_recovered || effects.torn_tail_recovered;
+  // The whole log, not the part of it that a running registry keeps in memory.
+  std::vector<MutationRecord> history;
+  if (auto st = fabric.load([&history](const MutationRecord& record) {
+        history.push_back(record);
+        return Status::ok();
+      });
+      !st.is_ok()) {
+    return cli::fail("fabric log rejected: " + sbf::to_string(st));
   }
 
   const AuditReport state_audit = audit_registry_state(state);
-  const AuditReport fabric_audit = audit_fabric_history(fabric.records());
+  const AuditReport fabric_audit = audit_fabric_history(history);
 
   std::cout << "store=" << store_id->view() << " dir=" << directory.string() << "\n"
             << "boot=" << state.boot().boot.value()
@@ -258,6 +274,27 @@ int main(int argc, char** argv) {
   cli::Options options;
   std::string error;
   if (!cli::parse(argc, argv, 2, options, error)) return cli::fail(error);
+  std::vector<cli::Rule> rules;
+  if (command == "inspect") {
+    rules = {cli::text_option("node"), cli::text_option("registry"), cli::text_option("scope"),
+             cli::text_option("domain")};
+  } else if (command == "define") {
+    rules = {cli::text_option("node"),   cli::text_option("registry"), cli::text_option("scope"),
+             cli::text_option("domain"), cli::text_option("owner"),    cli::text_option("policy"),
+             cli::flag_option("exclusive")};
+  } else if (command == "witness-status") {
+    rules = {cli::text_option("node"), cli::text_option("id"), cli::text_option("witness")};
+  } else if (command == "shutdown") {
+    rules = {cli::text_option("node"), cli::text_option("registry")};
+  } else if (command == "audit") {
+    rules = {cli::text_option("dir"), cli::text_option("store")};
+  } else if (command == "plan") {
+    rules = {cli::number_option("cases", 0, ~std::uint64_t{0}),
+             cli::number_option("seed", 0, ~std::uint64_t{0})};
+  } else if (command != "version") {
+    return cli::fail("unknown command: " + command);
+  }
+  if (!cli::accept(options, rules, error)) return cli::fail(error);
   if (auto st = net::initialize(); !st.is_ok()) return cli::fail("network init failed");
 
   if (command == "version") {

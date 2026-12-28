@@ -123,7 +123,7 @@ class WitnessClient {
   std::uint64_t failures() const noexcept { return failures_; }
 
  private:
-  Status read_frame(MessageType& type, std::string& payload);
+  Status read_frame(RequestId request, MessageType& type, std::string& payload);
 
   std::vector<Frame> pending_;
   WitnessId id_;

@@ -327,8 +327,14 @@ Status RegistryState::emit(std::vector<JournalRecord>& out_records, RecordKind k
   record.payload = std::move(payload);
   // The record is applied to in-memory state through exactly the same code path
   // that recovery uses, so live state and replayed state cannot diverge.
-  if (auto st = apply(record); !st.is_ok()) return st;
-  generation_.try_increment();
+  const Sequence sequence = registry_sequence_;
+  const Generation generation = generation_;
+  if (auto st = apply(record); !st.is_ok()) {
+    // The record is not written, so its number is still free.
+    registry_sequence_ = sequence;
+    generation_ = generation;
+    return st;
+  }
   out_records.push_back(std::move(record));
   return Status::ok();
 }
@@ -337,10 +343,11 @@ Status RegistryState::apply(const JournalRecord& record) {
   if (!record.sequence.is_set()) {
     return Status::make(Outcome::Corrupt, Reason::ValueOutOfRange);
   }
-  if (record.sequence.value() > registry_sequence_.value() + 1) {
+  if (record.sequence.value() != registry_sequence_.value() + 1) {
     return Status::make(Outcome::Corrupt, Reason::SequenceRegression, record.sequence.value());
   }
   registry_sequence_ = record.sequence;
+  generation_.try_increment();
   if (record.step > last_step_) last_step_ = record.step;
   clock_.observe_persisted(record.step);
 
@@ -377,6 +384,8 @@ Status RegistryState::apply(const JournalRecord& record) {
       if (auto st = decode_policy(reader, policy); !st.is_ok()) return st;
       if (auto st = reader.finish(); !st.is_ok()) return st;
       policy_ = policy;
+      policy_recorded_ = true;
+      decisions_.clear();
       return Status::ok();
     }
     case RecordKind::DomainDefine: {
@@ -414,6 +423,7 @@ Status RegistryState::apply(const JournalRecord& record) {
       EpochGrant grant;
       if (auto st = decode_grant(reader, grant); !st.is_ok()) return st;
       if (auto st = reader.finish(); !st.is_ok()) return st;
+      decisions_.erase(grant.id);
       auto st = lineage_.close_grant(grant.id, grant.state, grant.close_reason, grant.closed_at);
       if (st.outcome == Outcome::AlreadyExists) return Status::ok();
       return st;
@@ -665,6 +675,16 @@ Status RegistryState::define_domain(const DomainDefinition& definition,
   if (domains_.size() >= limits::kMaxDomains) {
     return Status::make(Outcome::Exhausted, Reason::BoundedTableFull, domains_.size());
   }
+  // The fence table must be able to hold every registered extent, or a domain could be
+  // defined that never gets authority.
+  std::set<ExtentId> extents(definition.scope.extents().begin(), definition.scope.extents().end());
+  for (const auto& [id, known] : domains_) {
+    (void)id;
+    extents.insert(known.scope.extents().begin(), known.scope.extents().end());
+  }
+  if (extents.size() > limits::kMaxIndexedExtents) {
+    return Status::make(Outcome::Exhausted, Reason::BoundedTableFull, extents.size());
+  }
   return emit(out_records, RecordKind::DomainDefine, encode_domain(definition), Status::ok(), now);
 }
 
@@ -672,8 +692,26 @@ Status RegistryState::define_policy(const ArbiterPolicy& policy,
                                     std::vector<JournalRecord>& out_records, Step now) {
   if (auto st = policy.validate(); !st.is_ok()) return st;
   ArbiterPolicy next = policy;
+  if (policy_.generation.value() == Generation::max_value()) {
+    return Status::make(Outcome::Exhausted, Reason::CounterOverflow);
+  }
   next.generation = Generation{policy_.generation.value() + 1};
+  // Evidence is judged against the generation of the quorum profile, which moves with it.
+  next.quorum.generation = next.generation;
   return emit(out_records, RecordKind::PolicyDefine, encode_policy(next), Status::ok(), now);
+}
+
+Status RegistryState::adopt_policy(const ArbiterPolicy& policy,
+                                   std::vector<JournalRecord>& out_records, Step now) {
+  if (auto st = policy.validate(); !st.is_ok()) return st;
+  if (!policy_recorded_) {
+    return emit(out_records, RecordKind::PolicyDefine, encode_policy(policy), Status::ok(), now);
+  }
+  ArbiterPolicy same = policy;
+  same.generation = policy_.generation;
+  same.quorum.generation = policy_.quorum.generation;
+  if (encode_policy(same) == encode_policy(policy_)) return Status::ok();
+  return define_policy(policy, out_records, now);
 }
 
 Status RegistryState::allocate_epoch(const AllocateEpochRequest& request,
@@ -738,6 +776,23 @@ Status RegistryState::allocate_epoch(const AllocateEpochRequest& request,
       ++idempotency_hits_;
       return response.status;
     }
+  }
+
+  for (const auto& grant : lineage_.grants()) {
+    if (grant.incarnation == request.incarnation && grant.domain == request.domain &&
+        request.attempt_sequence <= grant.attempt) {
+      // A late duplicate of an attempt that was answered and superseded. Taking it for a new
+      // one would fence the grant that replaced it.
+      response.status = Status::make(Outcome::Stale, Reason::SequenceRegression,
+                                     grant.attempt.value());
+      return response.status;
+    }
+  }
+
+  // Everything that can refuse the request is asked before the first grant is fenced.
+  if (!fences_.has_room_for(request.scope)) {
+    response.status = Status::make(Outcome::Exhausted, Reason::BoundedTableFull, fences_.size());
+    return response.status;
   }
 
   // Fence every open grant that overlaps the requested scope, whichever domain
@@ -947,8 +1002,14 @@ Status RegistryState::decide(const DecideRequest& request, DecideResponse& respo
 
   response.decision = decide_authority(authority, view);
   response.status = response.decision.status;
+  decisions_.erase(grant->id);
   if (response.decision.is_authoritative()) {
-    response.decision.valid_until = Step{now.value() + config_.lease_horizon_steps.value()};
+    // The lease horizon limits the decision. It never extends it beyond its evidence.
+    const std::uint64_t room = Step::max_value() - now.value();
+    const Step horizon{now.value() + std::min(room, config_.lease_horizon_steps.value())};
+    if (horizon < response.decision.valid_until) response.decision.valid_until = horizon;
+    response.decision.vector.grant = grant->id;
+    decisions_[grant->id] = LiveDecision{response.decision.valid_until, policy_.generation};
   }
   return response.status;
 }
@@ -990,6 +1051,27 @@ Status RegistryState::commit(const CommitRequest& request, CommitResponse& respo
   if (!(grant->fence_token == request.fence_token)) {
     response.status = Status::make(Outcome::Fenced, Reason::FenceTokenRegressed,
                                    grant->fence_token.value());
+    return response.status;
+  }
+
+  if (const FenceAdmission fenced = fences_.admit(request.fence_token, request.scope,
+                                                  request.incarnation, request.grant);
+      !fenced.admitted) {
+    // The grant is still on record as open, but its scope was fenced past its token.
+    response.status = fenced.status;
+    return response.status;
+  }
+  // An open grant is the claim to a scope, not the permission to use it. Only a current
+  // authoritative decision of this registry permits a mutation.
+  const auto decided = decisions_.find(grant->id);
+  if (decided == decisions_.end() || decided->second.policy_generation != policy_.generation) {
+    response.status = Status::make(Outcome::Refused, Reason::EligibilityNotAuthorization,
+                                   request.grant.value());
+    return response.status;
+  }
+  if (now > decided->second.valid_until) {
+    response.status = Status::make(Outcome::Stale, Reason::LeaseExpired,
+                                   decided->second.valid_until.value());
     return response.status;
   }
 
@@ -1041,12 +1123,26 @@ Status RegistryState::fence(const FenceRequest& request, FenceResponse& response
     return response.status;
   }
 
-  bool fenced_any = false;
+  if (request.incarnation.value() > incarnation_counter_.value()) {
+    // It was never issued: fencing it would disqualify whoever receives it later.
+    response.status = Status::make(Outcome::Invalid, Reason::IncarnationNotCurrent,
+                                   request.incarnation.value());
+    return response.status;
+  }
+  // Raising the mark of an extent ends every grant that holds it, so each of them is closed
+  // here. A request for an epoch that was superseded meanwhile must not end its successor.
+  std::vector<EpochGrant> targets;
   for (const EpochGrant* grant : lineage_.open_grants()) {
-    if (!(grant->domain == request.domain)) continue;
-    if (!(grant->extents == request.scope)) continue;
-    if (request.epoch.is_set() && !(grant->epoch == request.epoch)) continue;
-    const EpochGrant snapshot = *grant;
+    if (!grant->extents.overlaps(request.scope)) continue;
+    if (grant->domain == request.domain && request.epoch.is_set() &&
+        !(grant->epoch == request.epoch)) {
+      response.status = Status::make(Outcome::Stale, Reason::StaleEpoch, grant->epoch.value());
+      return response.status;
+    }
+    targets.push_back(*grant);
+  }
+  bool fenced_any = false;
+  for (const EpochGrant& snapshot : targets) {
     FenceToken token;
     if (auto st = fence_scope(snapshot.domain, snapshot.extents, snapshot.epoch,
                               snapshot.incarnation, snapshot.id,
@@ -1064,7 +1160,7 @@ Status RegistryState::fence(const FenceRequest& request, FenceResponse& response
       response.status = st;
       return response.status;
     }
-    fenced_any = true;
+    fenced_any = fenced_any || snapshot.extents.is_superset_of(request.scope);
   }
   if (!fenced_any) {
     // Fencing a scope with no open grant is still meaningful: it raises the
@@ -1356,6 +1452,8 @@ Status RegistryState::deserialize(std::string_view bytes) {
   generation_ = Generation{generation == 0 ? 1 : generation};
   commits_ = commits;
   policy_ = policy;
+  policy_recorded_ = true;
+  decisions_.clear();
   domains_ = std::move(domains);
   fences_ = std::move(fences);
   lineage_ = std::move(lineage);

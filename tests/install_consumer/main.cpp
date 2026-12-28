@@ -6,6 +6,7 @@
 // log with its integrity checks.
 
 #include <cstdio>
+#include <chrono>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -127,7 +128,9 @@ int main() {
   expect(plan.authorized.size() <= 1, "plan is bounded by the candidate set");
 
   // Durable log round trip through the installed API.
-  const auto directory = std::filesystem::temp_directory_path() / "sbf-consumer-state";
+  const auto directory = std::filesystem::temp_directory_path() /
+                         ("sbf-consumer-state-" +
+                          std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
   std::error_code ec;
   std::filesystem::remove_all(directory, ec);
   StoreOpenOptions options;
@@ -141,6 +144,7 @@ int main() {
   journal.step = Step{1};
   expect(store.append(journal).is_ok(), "record appends and flushes");
   expect(!store.append(journal).is_ok(), "a repeated sequence is refused");
+  store = Store{};  // lets go of the journal
   std::filesystem::remove_all(directory, ec);
 
   if (failures == 0) {

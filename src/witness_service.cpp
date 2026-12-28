@@ -1,3 +1,5 @@
+#include <system_error>
+#include <chrono>
 #include <algorithm>
 #include <map>
 #include <mutex>
@@ -60,8 +62,12 @@ void WitnessService::start() {
 void WitnessService::stop() {
   if (stopping_.exchange(true)) return;
   listener_.stop();
-  std::shared_ptr<void> raw = hub_;
-  if (raw) static_cast<internal::ConnectionHub*>(raw.get())->begin_stop();
+  std::shared_ptr<internal::ConnectionHub> hub;
+  {
+    std::lock_guard<std::mutex> guard(hub_mutex_);
+    hub = hub_;
+  }
+  if (hub) hub->begin_stop();
 }
 
 void WitnessService::join() {
@@ -88,6 +94,12 @@ Status WitnessService::attest(const AttestRequest& request, AttestResponse& resp
     // step there is no way to say anything about validity, so the witness says
     // nothing rather than guessing.
     response.status = Status::make(Outcome::Unknown, Reason::ValueOutOfRange);
+    return response.status;
+  }
+  if (request.requester_step.value() > Step::max_value() - config_.attestation_horizon_steps) {
+    // Its validity would end before it begins.
+    response.status = Status::make(Outcome::Invalid, Reason::ValueOutOfRange,
+                                   request.requester_step.value());
     return response.status;
   }
   if (!clock_.advance()) {
@@ -181,11 +193,17 @@ void WitnessService::run() {
     const Status accepted = listener_.accept(*socket);
     if (!accepted.is_ok()) {
       if (accepted.outcome == Outcome::Closed) break;
+      // Out of descriptors, for one: the next attempt needs a moment, not the processor.
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
       continue;
     }
     if (stopping_.load()) break;
-    hub->add(socket);
-    std::thread worker([this, hub, socket]() {
+    if (!hub->add(socket)) {
+      socket->close();
+      continue;
+    }
+    const auto serve = [this, hub, socket]() {
+      bool refused = false;
       FrameDecoder decoder;
       std::vector<Frame> frames;
       SessionBinding binding;
@@ -246,6 +264,11 @@ void WitnessService::run() {
               payload = encode(response);
               type = MessageType::HelloResponse;
             } else {
+              ErrorResponse error;
+              error.status = Status::make(Outcome::Invalid, Reason::SessionMismatch);
+              error.detail = "first frame must be a hello";
+              payload = encode(error);
+              type = MessageType::ErrorResponse;
               stop_connection = true;
             }
           } else if (frame.header.request_id.value() <= binding.last_request.value()) {
@@ -277,6 +300,7 @@ void WitnessService::run() {
               WitnessStatusRequest request;
               handled = decode(frame.payload, request);
               WitnessStatusResponse response;
+              if (handled.is_ok()) handled = request.envelope.validate_against(binding);
               if (handled.is_ok()) {
                 std::lock_guard<std::mutex> guard(mutex_);
                 response.status = Status::ok();
@@ -287,6 +311,7 @@ void WitnessService::run() {
                 response.step = clock_.now();
               } else {
                 response.status = handled;
+                stop_connection = handled.reason == Reason::SessionMismatch;
               }
               response.attestations_issued = issued_.load();
               response.refusals_conflict = refusals_conflict_.load();
@@ -313,13 +338,24 @@ void WitnessService::run() {
         }
         frames.clear();
         handled_.fetch_add(1);
+        refused = stop_connection && !stopping_.load();
         if (stop_connection || stopping_.load()) break;
       }
-      socket->shutdown();
-      socket->close();
+      if (binding.session.is_set()) {
+        std::lock_guard<std::mutex> guard(mutex_);
+        std::erase_if(sessions_, [&binding](const SessionBinding& session) {
+          return session.session == binding.session;
+        });
+      }
+      hub->end(socket, refused);
       hub->remove(socket);
-    });
-    worker.detach();
+    };
+    try {
+      std::thread(serve).detach();
+    } catch (const std::system_error&) {
+      hub->end(socket, false);
+      hub->remove(socket);
+    }
   }
   if (stopping_.load()) listener_.stop();
   hub->begin_stop();
@@ -387,7 +423,7 @@ Status WitnessClient::connect(const HelloRequest& hello) {
   }
   MessageType type = MessageType::Invalid;
   std::string payload;
-  if (auto st = read_frame(type, payload); !st.is_ok()) {
+  if (auto st = read_frame(frame.header.request_id, type, payload); !st.is_ok()) {
     last_failure_ = st;
     close();
     return st;
@@ -430,11 +466,17 @@ void WitnessClient::close() {
   connected_ = false;
 }
 
-Status WitnessClient::read_frame(MessageType& type, std::string& payload) {
+Status WitnessClient::read_frame(RequestId request, MessageType& type, std::string& payload) {
   for (;;) {
     if (!pending_.empty()) {
       Frame frame = std::move(pending_.front());
       pending_.erase(pending_.begin());
+      if (frame.header.request_id != request) {
+        // The answer to something else. Nothing on this stream can be matched any more.
+        connected_ = false;
+        return Status::make(Outcome::Invalid, Reason::RequestIdRegression,
+                            frame.header.request_id.value());
+      }
       type = frame.header.type;
       payload = std::move(frame.payload);
       return Status::ok();
@@ -493,7 +535,7 @@ Status WitnessClient::attest(const DomainId& domain, const Scope& scope, Epoch e
   }
   MessageType type = MessageType::Invalid;
   std::string payload;
-  if (auto st = read_frame(type, payload); !st.is_ok()) {
+  if (auto st = read_frame(frame.header.request_id, type, payload); !st.is_ok()) {
     ++failures_;
     last_failure_ = st;
     return st;

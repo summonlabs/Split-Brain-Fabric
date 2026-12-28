@@ -27,8 +27,8 @@ audit, not a claim of exhaustiveness.
   performing socket I/O. There is no second service-level mutex, so cross-object
   mutex order inversion is structurally impossible between registry and witness
   state.
-* Shutdown order: set the stop flag -> stop the listener (which wakes a blocked
-  `accept`) -> shut every live socket down -> wait on a condition variable for
+* Shutdown order: set the stop flag -> stop the listener (`accept` waits in
+  bounded steps and lets go of the handle between two of them) -> shut every live socket down -> wait on a condition variable for
   the active count to reach zero -> join the accept thread.
 
 ### Checklist walked explicitly

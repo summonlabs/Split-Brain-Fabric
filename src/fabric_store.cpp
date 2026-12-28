@@ -1,5 +1,7 @@
 #include "sbf/fabric_store.hpp"
 
+#include "file_io.hpp"
+
 #include <algorithm>
 #include "sbf/protocol.hpp"
 #include <cstdio>
@@ -30,18 +32,19 @@ std::uint32_t read_u32(const char* p) {
          (static_cast<std::uint32_t>(static_cast<std::uint8_t>(p[3])) << 24);
 }
 
-Status flush_to_disk(std::FILE* file) {
-  if (std::fflush(file) != 0) return Status::make(Outcome::Unreachable, Reason::EffectNotVerified, 1);
+// Whether the file holds exactly these bytes at the offset.
+bool holds(const std::filesystem::path& path, std::uint64_t offset, std::string_view bytes) {
+  std::FILE* file = internal::open_file(path, "rb");
+  if (file == nullptr) return false;
 #ifdef _WIN32
-  if (_commit(_fileno(file)) != 0) {
-    return Status::make(Outcome::Unreachable, Reason::EffectNotVerified, 2);
-  }
+  const bool placed = _fseeki64(file, static_cast<long long>(offset), SEEK_SET) == 0;
 #else
-  if (fsync(fileno(file)) != 0) {
-    return Status::make(Outcome::Unreachable, Reason::EffectNotVerified, 3);
-  }
+  const bool placed = fseeko(file, static_cast<off_t>(offset), SEEK_SET) == 0;
 #endif
-  return Status::ok();
+  std::string found(bytes.size(), '\0');
+  const bool read = placed && std::fread(found.data(), 1, found.size(), file) == found.size();
+  std::fclose(file);
+  return read && found == bytes;
 }
 
 bool operation_valid(std::string_view operation) noexcept {
@@ -127,6 +130,7 @@ FabricStore::~FabricStore() {
 FabricStore::FabricStore(FabricStore&& other) noexcept
     : path_(std::move(other.path_)),
       file_(other.file_),
+      log_bytes_(other.log_bytes_),
       store_id_(std::move(other.store_id_)),
       fences_(std::move(other.fences_)),
       owners_(std::move(other.owners_)),
@@ -142,6 +146,7 @@ FabricStore& FabricStore::operator=(FabricStore&& other) noexcept {
     if (file_ != nullptr) std::fclose(static_cast<std::FILE*>(file_));
     path_ = std::move(other.path_);
     file_ = other.file_;
+    log_bytes_ = other.log_bytes_;
     store_id_ = std::move(other.store_id_);
     fences_ = std::move(other.fences_);
     owners_ = std::move(other.owners_);
@@ -158,7 +163,9 @@ Status FabricStore::open(const std::filesystem::path& directory, const StoreId& 
                          const StoreOpenOptions& options, FabricStore& out,
                          StoreRecoveryReport& report) {
   if (store_id.empty()) return Status::make(Outcome::Invalid, Reason::EmptyValue);
-  if (auto st = ensure_directory(directory); !st.is_ok()) return st;
+  if (!options.read_only) {
+    if (auto st = ensure_directory(directory); !st.is_ok()) return st;
+  }
 
   FabricStore store;
   store.path_ = directory / "sbf.fabric";
@@ -166,9 +173,14 @@ Status FabricStore::open(const std::filesystem::path& directory, const StoreId& 
   store.last_sequence_ = Sequence{0};
 
   const std::filesystem::path header_path = directory / "sbf.fabric.store";
-  std::error_code ec;
-  if (!std::filesystem::exists(header_path, ec)) {
-    if (!options.create_if_missing) return Status::make(Outcome::NotFound, Reason::StoreNotFound);
+  bool header_exists = false;
+  bool log_exists = false;
+  if (auto st = internal::file_present(header_path, header_exists); !st.is_ok()) return st;
+  if (auto st = internal::file_present(store.path_, log_exists); !st.is_ok()) return st;
+  if (!header_exists) {
+    // The header is written first: effects without it belong to no store that could be named.
+    if (log_exists) return Status::make(Outcome::Corrupt, Reason::StoreNotFound);
+    if (!options.create_if_missing || options.read_only) return Status::make(Outcome::NotFound, Reason::StoreNotFound);
     StoreHeader header;
     header.store_id = store_id;
     header.created_at = Step{1};
@@ -183,7 +195,7 @@ Status FabricStore::open(const std::filesystem::path& directory, const StoreId& 
     }
   }
 
-  if (std::filesystem::exists(store.path_, ec)) {
+  if (log_exists) {
     std::string bytes;
     if (auto st = read_file_bounded(store.path_, limits::kMaxFabricStoreBytes, bytes); !st.is_ok()) {
       return st;
@@ -207,6 +219,15 @@ Status FabricStore::open(const std::filesystem::path& directory, const StoreId& 
         return Status::make(Outcome::Corrupt, Reason::ImpossibleLength, length);
       }
       if (bytes.size() - offset - kFabricRecordPrefix < length) {
+        // A torn record is the beginning of one. When the bytes already hold a whole record,
+        // or cannot begin one, the length is damaged, and what follows it is not a tail.
+        CanonicalReader rest(std::string_view(bytes.data() + offset + kFabricRecordPrefix,
+                                              bytes.size() - offset - kFabricRecordPrefix));
+        MutationRecord partial;
+        const Status begun = decode(rest, partial);
+        if (begun.is_ok() || begun.reason != Reason::TruncatedFrame) {
+          return Status::make(Outcome::Corrupt, Reason::ImpossibleLength, length);
+        }
         if (!options.allow_torn_tail_recovery) {
           return Status::make(Outcome::Corrupt, Reason::TornTail, offset);
         }
@@ -236,16 +257,11 @@ Status FabricStore::open(const std::filesystem::path& directory, const StoreId& 
       report.last_sequence = record.store_sequence;
       report.last_step = record.committed_at;
     }
-    if (report.torn_tail_recovered) {
-      std::FILE* file = std::fopen(store.path_.string().c_str(), "r+b");
-      if (file == nullptr) return Status::make(Outcome::Unreachable, Reason::StoreNotFound);
-#ifdef _WIN32
-      const int rc = _chsize_s(_fileno(file), static_cast<long long>(good_end));
-#else
-      const int rc = ftruncate(fileno(file), static_cast<off_t>(good_end));
-#endif
-      std::fclose(file);
-      if (rc != 0) return Status::make(Outcome::Unreachable, Reason::EffectNotVerified);
+    store.log_bytes_ = good_end;
+    if (good_end != bytes.size()) {
+      if (!options.read_only) {
+        if (auto st = internal::cut_file(store.path_, good_end); !st.is_ok()) return st;
+      }
       store.torn_tail_recovered_ = true;
     }
     if (store.records_.size() > limits::kMaxSnapshotRecords) {
@@ -257,9 +273,10 @@ Status FabricStore::open(const std::filesystem::path& directory, const StoreId& 
     }
   }
 
-  std::FILE* file = std::fopen(store.path_.string().c_str(), "ab");
-  if (file == nullptr) return Status::make(Outcome::Unreachable, Reason::StoreNotFound);
-  store.file_ = file;
+  if (!options.read_only) {
+    store.file_ = internal::open_file(store.path_, "ab");
+    if (store.file_ == nullptr) return Status::make(Outcome::Unreachable, Reason::StoreNotFound);
+  }
   out = std::move(store);
   return Status::ok();
 }
@@ -338,22 +355,22 @@ Status FabricStore::admit(const DomainId& domain, FenceToken token, const Scope&
   put_u32(prefix, static_cast<std::uint32_t>(payload.size()));
   put_u32(prefix, crc32c(payload));
 
-  auto* file = static_cast<std::FILE*>(file_);
-  if (std::fwrite(prefix.data(), 1, prefix.size(), file) != prefix.size()) {
-    return Status::make(Outcome::Unknown, Reason::EffectNotVerified, 1);
+  prefix.append(payload);
+  if (log_bytes_ + prefix.size() > limits::kMaxFabricStoreBytes) {
+    // A longer log would be refused when it is read again.
+    return Status::make(Outcome::Exhausted, Reason::ResourceExhausted, log_bytes_);
   }
-  if (std::fwrite(payload.data(), 1, payload.size(), file) != payload.size()) {
-    return Status::make(Outcome::Unknown, Reason::EffectNotVerified, 2);
-  }
-  if (auto st = flush_to_disk(file); !st.is_ok()) {
-    // The effect may or may not be durable. The caller must treat this as
-    // UNKNOWN, never as success and never as a clean refusal.
+  const std::uint64_t at = log_bytes_;
+  if (auto st = internal::append_whole(path_, file_, prefix, log_bytes_); !st.is_ok()) {
     return Status::make(Outcome::Unknown, Reason::EffectNotVerified, st.aux);
   }
-
+  // The effect is reported as verified, so it is read back from the log itself.
+  if (!holds(path_, at, prefix)) {
+    return Status::make(Outcome::Unknown, Reason::EffectNotVerified, 5);
+  }
   record = candidate;
   last_sequence_ = candidate.store_sequence;
-  bytes_written_ += prefix.size() + payload.size();
+  bytes_written_ += prefix.size();
   record_owner(candidate);
   if (records_.size() >= limits::kMaxSnapshotRecords) {
     records_.erase(records_.begin());
@@ -377,8 +394,9 @@ const ExtentFenceState* FabricStore::owner_of(const ExtentId& extent) const noex
 }
 
 Status FabricStore::load(const std::function<Status(const MutationRecord&)>& visitor) const {
-  std::error_code ec;
-  if (!std::filesystem::exists(path_, ec)) return Status::ok();
+  bool present = false;
+  if (auto st = internal::file_present(path_, present); !st.is_ok()) return st;
+  if (!present) return Status::ok();
   std::string bytes;
   if (auto st = read_file_bounded(path_, limits::kMaxFabricStoreBytes, bytes); !st.is_ok()) {
     return st;

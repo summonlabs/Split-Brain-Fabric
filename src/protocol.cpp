@@ -256,6 +256,11 @@ Status FrameDecoder::push(std::string_view chunk, std::vector<Frame>& out) {
       return failure_;
     }
     header.type = static_cast<MessageType>(type_raw);
+    if (header.flags != 0) {
+      // Version 1 defines no flag; one that is set asks for something this side ignores.
+      poison(Status::make(Outcome::Invalid, Reason::ValueOutOfRange, header.flags));
+      return failure_;
+    }
     // The declared length is validated *before* any allocation for the payload.
     if (header.payload_length > max_payload_) {
       poison(Status::make(Outcome::Exhausted, Reason::OversizedPayload, header.payload_length));
